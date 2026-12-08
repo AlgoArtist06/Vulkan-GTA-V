@@ -15,4 +15,3 @@ pub(crate) fn copy_range(bytes: u64, offset: u64) -> Result<(), String> {
         Err("counter copy requires four aligned bytes within the destination".into())
     } else { Ok(()) }
 }
-

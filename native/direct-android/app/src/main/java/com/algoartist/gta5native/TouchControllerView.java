@@ -411,8 +411,8 @@ public final class TouchControllerView extends View {
         anchored = false;
         long now = SystemClock.uptimeMillis();
         float dt = Math.max(8f, now - lastMove[pointer]);
-        // dp per frame at 60 Hz; 4 dp per frame turns at full stick speed at LOOK x1.
-        float k = lookSpeed / (dp(4) * dt / 16.7f);
+        // dp per frame at 60 Hz; 1.5 dp per frame turns at full stick speed at LOOK x1.
+        float k = lookSpeed / (dp(1.5f) * dt / 16.7f);
         lookX = clamp((x - lastX[pointer]) * k);
         lookY = clamp((y - lastY[pointer]) * k);
         lastX[pointer] = x;
@@ -548,7 +548,7 @@ public final class TouchControllerView extends View {
             case "SIZE +": scale = Math.min(1.5f, scale + 0.1f); save(); break;
             case "SIZE -": scale = Math.max(0.7f, scale - 0.1f); save(); break;
             case "OPACITY": opacity = opacity >= 0.95f ? 0.35f : Math.min(1f, opacity + 0.2f); save(); break;
-            case "LOOK SPEED": lookSpeed = lookSpeed >= 2.0f ? 0.5f : lookSpeed + 0.25f; save(); break;
+            case "LOOK SPEED": lookSpeed = lookSpeed >= 3.0f ? 0.5f : lookSpeed + 0.25f; save(); break;
             default: break;
         }
     }

@@ -21,4 +21,3 @@ pub(crate) fn plan(colors: &[Option<Extent>], depth: Option<Extent>) -> Result<(
     let count = colors.iter().rposition(Option::is_some).map_or(0, |slot| slot + 1);
     Ok((reference, count))
 }
-

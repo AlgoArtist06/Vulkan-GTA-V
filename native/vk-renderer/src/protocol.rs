@@ -813,5 +813,3 @@ fn validate_payload(opcode: Opcode, payload: &[u32]) -> Result<(), DecodeError> 
     }
     Ok(())
 }
-
-

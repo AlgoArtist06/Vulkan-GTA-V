@@ -425,5 +425,3 @@ impl SharedMemory for NativeMmapMemory {
         self.notify(address, waiters).map_err(Into::into)
     }
 }
-
-

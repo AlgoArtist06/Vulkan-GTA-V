@@ -849,8 +849,6 @@ impl SaveStore {
         Ok(store)
     }
 
-
-
     pub fn put(
         &self,
         virtual_path: &str,
@@ -1604,5 +1602,3 @@ impl<'a> JsonParser<'a> {
         }
     }
 }
-
-

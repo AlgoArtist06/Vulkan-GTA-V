@@ -2,6 +2,10 @@ plugins {
     id 'com.android.application'
 }
 
+// APFS staging avoids exFAT AppleDouble files entering Java/D8 class inputs.
+layout.buildDirectory.set(new File(System.getProperty('user.home'),
+        '.cache/gta5-release-1.0.1/app'))
+
 android {
     namespace 'com.algoartist.gta5native'
     compileSdk 35
@@ -10,9 +14,28 @@ android {
         applicationId 'com.algoartist.gta5native.dev'
         minSdk 31
         targetSdk 35
-        versionCode 20261019
-        versionName '2026.10.19'
+        // Above 1.0.0's 20261019, so 1.0.1 installs over it and keeps the game data.
+        versionCode 20261208
+        versionName '1.0.1'
         ndk { abiFilters 'arm64-v8a' }
+    }
+
+    // 1.0.0 was signed with this key: an update must use the same one, or Android refuses it and a
+    // reinstall would delete the game data in Android/obb.
+    signingConfigs {
+        release {
+            storeFile file(System.getProperty('user.home') + '/.android/debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
     }
 
     compileOptions {
@@ -20,9 +43,16 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    // Staged by stage_title.py (build_apk.py) from the web build's title/ files.
+    sourceSets {
+        main {
+            assets.srcDirs += [new File(System.getProperty('user.home'), '.cache/gta5-native-direct-android/title-assets')]
+        }
+    }
+
     packaging {
         jniLibs {
-            // libadrenotools (custom Vulkan driver for the DXVK path) needs its hook libraries extracted to nativeLibraryDir.
+            // Matches android:extractNativeLibs: the library is stored compressed and extracted at install.
             useLegacyPackaging = true
             excludes += ['**/._*']
         }

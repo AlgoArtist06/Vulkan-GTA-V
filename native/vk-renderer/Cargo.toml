@@ -21,3 +21,7 @@ opt-level = 2
 debug = 0
 strip = "debuginfo"
 codegen-units = 1
+
+# gpu-allocator 0.28.0 with a fast chunk-id hash in its free-list allocator (see the gta5 patch note in it).
+[patch.crates-io]
+gpu-allocator = { path = "../vendor/gpu-allocator" }

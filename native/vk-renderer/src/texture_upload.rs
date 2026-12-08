@@ -37,5 +37,3 @@ pub(crate) fn validate_upload(
     if required > payload as u64 { return Err("texture upload payload is shorter than its row layout"); }
     Ok(())
 }
-
-

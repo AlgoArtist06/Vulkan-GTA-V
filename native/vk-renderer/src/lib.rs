@@ -1,10 +1,12 @@
 //! Browser-free native renderer: the engine's D3D11-style command ring recorded straight into Vulkan.
 
 mod attachments;
+mod dxvk_spirv;
 mod gpu;
 mod mipmaps;
 mod movie;
 mod protocol;
+mod recorder;
 mod renderer;
 mod scissor;
 mod shader;

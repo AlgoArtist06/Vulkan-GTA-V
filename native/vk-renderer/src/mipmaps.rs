@@ -12,5 +12,3 @@ pub(crate) fn passes(total_mips: u32, total_layers: u32, first_mip: u32, mip_cou
     for layer in first_layer..layer_end { for destination_mip in first_mip+1..mip_end { result.push(Pass{source_mip:destination_mip-1,destination_mip,layer}); } }
     Ok(result)
 }
-
-

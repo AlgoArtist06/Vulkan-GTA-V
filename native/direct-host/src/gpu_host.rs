@@ -37,6 +37,23 @@ const COMPLETION_POLL: Duration = Duration::from_millis(1);
 const CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SURFACE_RESPONSE_TIMEOUT: Duration = Duration::from_millis(750);
 
+/// One ANativeWindow reference owned by a queued attach or resume. The caller stops waiting after
+/// `SURFACE_RESPONSE_TIMEOUT` and releases its own reference, but the worker may handle the request later.
+struct WindowHold(*mut c_void);
+// The NDK reference count is thread-safe; only the worker reads the pointer.
+unsafe impl Send for WindowHold {}
+impl WindowHold {
+    /// The caller must hold a live reference to `window_address` for the duration of this call.
+    fn new(window_address: usize) -> Self {
+        let window = window_address as *mut c_void;
+        unsafe { crate::android_surface::ANativeWindow_acquire(window.cast()) };
+        Self(window)
+    }
+}
+impl Drop for WindowHold {
+    fn drop(&mut self) { unsafe { crate::android_surface::ANativeWindow_release(self.0.cast()) }; }
+}
+
 fn receive_response<T>(receiver: Receiver<T>) -> Result<T, GpuHostError> {
     receiver.recv_timeout(CONTROL_RESPONSE_TIMEOUT).map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => GpuHostError::WorkerFailed("GPU worker response timed out".to_string()),
@@ -206,7 +223,8 @@ impl GpuHostControl {
         if window_address == 0 {
             return Err(GpuHostError::Renderer("ANativeWindow pointer is null".to_string()));
         }
-        self.request_unit(|response| Request::Attach { window_address, response })
+        let window = WindowHold::new(window_address);
+        self.request_unit(|response| Request::Attach { window, response })
     }
     pub fn set_movie_source(&self, source: Option<MovieFrameSource>) -> Result<(), GpuHostError> {
         self.request_unit(|response| Request::MovieSource { source,response })
@@ -229,8 +247,9 @@ impl GpuHostControl {
         if window_address == 0 {
             return Err(GpuHostError::Renderer("ANativeWindow pointer is null".to_string()));
         }
+        let window = WindowHold::new(window_address);
         self.request_unit(|response| Request::Resume {
-            window_address,
+            window,
             width,
             height,
             response,
@@ -291,7 +310,7 @@ enum Request {
         response: SyncSender<Result<(), GpuHostError>>,
     },
     Attach {
-        window_address: usize,
+        window: WindowHold,
         response: SyncSender<Result<(), GpuHostError>>,
     },
     Resize {
@@ -303,7 +322,7 @@ enum Request {
         response: SyncSender<Result<(), GpuHostError>>,
     },
     Resume {
-        window_address: usize,
+        window: WindowHold,
         width: u32,
         height: u32,
         response: SyncSender<Result<(), GpuHostError>>,
@@ -694,14 +713,14 @@ fn handle_bound(request: Request, runtime: &mut BoundRuntime) -> bool {
         Request::Status { response } => {
             let _ = response.send(Ok(runtime.status()));
         }
-        Request::Attach { window_address, response } => {
-            let result = if window_address == 0 {
+        Request::Attach { window, response } => {
+            let result = if window.0.is_null() {
                 Err(GpuHostError::Renderer("ANativeWindow pointer is null".to_string()))
             } else {
                 unsafe {
                     runtime
                         .renderer
-                        .attach_anative_window(window_address as *mut c_void)
+                        .attach_anative_window(window.0)
                         .map_err(renderer_error)
                         .map(|()| {
                             runtime.paused = false;
@@ -723,14 +742,14 @@ fn handle_bound(request: Request, runtime: &mut BoundRuntime) -> bool {
             runtime.renderer.detach_surface();
             let _ = response.send(Ok(()));
         }
-        Request::Resume { window_address, width, height, response } => {
-            let result = if window_address == 0 {
+        Request::Resume { window, width, height, response } => {
+            let result = if window.0.is_null() {
                 Err(GpuHostError::Renderer("ANativeWindow pointer is null".to_string()))
             } else {
                 unsafe {
                     runtime
                         .renderer
-                        .attach_anative_window(window_address as *mut c_void)
+                        .attach_anative_window(window.0)
                         .map_err(renderer_error)
                         .and_then(|()| runtime.renderer.resize_surface(width, height).map_err(renderer_error))
                         .map(|()| {
@@ -870,5 +889,3 @@ fn worker(requests: Receiver<Request>, ready: SyncSender<Result<(), GpuHostError
         }
     }
 }
-
-

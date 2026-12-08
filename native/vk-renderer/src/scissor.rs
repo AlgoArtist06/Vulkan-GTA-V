@@ -10,4 +10,3 @@ pub(crate) fn native_rect(enabled: bool, rect: Option<[u32;4]>, width: u32, heig
     let right = clip(r[2], width).max(x); let bottom = clip(r[3], height).max(y);
     Ok(Some([x,y,right-x,bottom-y]))
 }
-

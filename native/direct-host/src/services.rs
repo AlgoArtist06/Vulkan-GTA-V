@@ -145,7 +145,7 @@ impl Host {
         match bare {
             "wasm_now_ms"|"emscripten_date_now"=>Ok(now_ms().to_bits()),
             "emscripten_get_now"=>Ok((now_ms()).to_bits()),
-            "emscripten_num_logical_cores"=>Ok(std::thread::available_parallelism().map(|count|count.get() as u64).unwrap_or(1)),
+            "emscripten_num_logical_cores"=>Ok(engine_cores()),
             "wasm_module_int_js"=>{need(args,2,name)?;let _=self.heap().read_c_text(args[0],4096).map_err(|error|error.message)?;Ok(args[1] as u32 as u64)}
             "wasm_print_line_js"=>{need(args,1,name)?;self.log(args[0],false)?;Ok(0)}
             "wasm_hang_line_js"=>{need(args,1,name)?;self.log(args[0],true)?;Ok(0)}
@@ -331,11 +331,31 @@ fn apply_input_event(heap:&NativeMmapMemory,base:u64,viewport:(u32,u32),kind:i32
 }
 
 /// Opaque C-owned handle. Destroy it before C unmaps `base`.
-pub struct Services {host:Mutex<Host>,error:Mutex<Vec<u8>>}
+pub struct Services {host:Mutex<Host>}
+// Per thread: each caller reads the message right after its own failed call, so other threads cannot overwrite or clear it.
+thread_local!{static LAST_ERROR:std::cell::RefCell<Vec<u8>>=const{std::cell::RefCell::new(Vec::new())};}
+/// Cores the engine sizes its worker pools by: 3/8 of the phone's (at least 2). The engine sizes its pools for a PC;
+/// with all 8 S24 cores its 82 threads woke 9,100 times/s; reporting 4 (65 threads, 5,700 wake-ups/s) ran the 44 C
+/// plateau GPU 6.7% faster with 6.7% more FPS, and 3 (59 threads, 4,800/s) another 3.8% and 2.0%
+/// (evidence/clock-hillclimb-2026-10-21, H1 and H7). `debug.gta5.cores N` overrides it.
+fn engine_cores()->u64 {
+    let phone=std::thread::available_parallelism().map(|count|count.get() as u64).unwrap_or(1);
+    debug_property("debug.gta5.cores").and_then(|text|text.trim().parse::<u64>().ok()).filter(|cores|(1..=phone).contains(cores)).unwrap_or((phone*3/8).max(2).min(phone))
+}
+#[cfg(target_os="android")]
+fn debug_property(name:&str)->Option<String> {
+    unsafe extern "C" {fn __system_property_get(name:*const c_char,value:*mut c_char)->i32;}
+    let name=CString::new(name).ok()?;
+    let mut value=[0 as c_char;92];
+    if unsafe{__system_property_get(name.as_ptr(),value.as_mut_ptr())}<=0 {return None;}
+    Some(unsafe{CStr::from_ptr(value.as_ptr())}.to_string_lossy().into_owned())
+}
+#[cfg(not(target_os="android"))]
+fn debug_property(_name:&str)->Option<String> {None}
 fn now_ms()->f64 {SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()*1000.0}
 fn need(args:&[u64],count:usize,name:&str)->Result<(),String> {if args.len()<count{Err(format!("{name} needs {count} arguments"))}else{Ok(())}}
-fn set_error(services:&Services,message:String) {if let Ok(mut error)=services.error.lock(){*error=message.into_bytes();}}
-fn clear_error(services:&Services) {if let Ok(mut error)=services.error.lock(){error.clear();}}
+fn set_error(message:String) {LAST_ERROR.with(|error|*error.borrow_mut()=message.into_bytes());}
+fn clear_error() {LAST_ERROR.with(|error|error.borrow_mut().clear());}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta_native_services_create(base:*mut c_void,reserved:usize,logical_size:*const AtomicU64,assets:*const c_char,saves:*const c_char)->*mut Services {
@@ -345,7 +365,7 @@ pub unsafe extern "C" fn gta_native_services_create(base:*mut c_void,reserved:us
         let saves=unsafe{CStr::from_ptr(saves)}.to_str().map_err(|_|"save root is not UTF-8")?;
         let heap=unsafe{NativeMmapMemory::from_raw_with_size(base.cast(),reserved,logical_size)}.map_err(|error|error.to_string())?;
         let saves_root=PathBuf::from(saves);
-        Ok(Services{host:Mutex::new(Host{heap,assets_root:PathBuf::from(assets),saves_root,started:Instant::now(),manifest:None,fs:None,io:None,audio:None,input_address:None,viewport:(1,1),focused:true,locked:true,stdout_line:Vec::new(),stderr_line:Vec::new(),start_mode:0,app_lines:std::collections::VecDeque::new()}),error:Mutex::new(Vec::new())})
+        Ok(Services{host:Mutex::new(Host{heap,assets_root:PathBuf::from(assets),saves_root,started:Instant::now(),manifest:None,fs:None,io:None,audio:None,input_address:None,viewport:(1,1),focused:true,locked:true,stdout_line:Vec::new(),stderr_line:Vec::new(),start_mode:0,app_lines:std::collections::VecDeque::new()})})
     })();
     match result {Ok(services)=>Box::into_raw(Box::new(services)),Err(_)=>ptr::null_mut()}
 }
@@ -354,13 +374,14 @@ pub unsafe extern "C" fn gta_native_services_call(services:*mut Services,name:*c
     let Some(services)=(unsafe{services.as_ref()}) else{return -1;};
     let call=(||->Result<u64,String>{if name.is_null()||result.is_null()||(argc>0&&args.is_null()){return Err("invalid C service call pointers".into());}let name=unsafe{CStr::from_ptr(name)}.to_str().map_err(|_|"import name is not UTF-8")?;let args=if argc==0{&[][..]}else{unsafe{std::slice::from_raw_parts(args,argc)}};services.host.lock().map_err(|_|"service host mutex poisoned")?.dispatch(name,args)})();
     // The error is read only after a failure, which overwrites it: no lock on success.
-    match call {Ok(value)=>{unsafe{*result=value};0}Err(error)=>{set_error(services,error);-1}}
+    match call {Ok(value)=>{unsafe{*result=value};0}Err(error)=>{set_error(error);-1}}
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta_native_services_last_error(services:*const Services,out:*mut c_char,capacity:usize)->usize {
-    let Some(services)=(unsafe{services.as_ref()}) else{return 0;};let Ok(error)=services.error.lock() else{return 0;};
+    if services.is_null() {return 0;}
+    LAST_ERROR.with(|error|{let error=error.borrow();
     if !out.is_null()&&capacity>0 {let count=error.len().min(capacity-1);unsafe{ptr::copy_nonoverlapping(error.as_ptr(),out.cast::<u8>(),count);*out.add(count)=0;}}
-    error.len()
+    error.len()})
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta_native_services_input_address(services:*const Services)->u64 {unsafe{services.as_ref()}.and_then(|services|services.host.lock().ok().and_then(|host|host.input_address)).unwrap_or(0)}
@@ -375,7 +396,7 @@ pub unsafe extern "C" fn gta_native_services_input_address(services:*const Servi
 pub unsafe extern "C" fn gta_native_services_input(services:*mut Services,kind:i32,code:i32,value:f32,value2:f32)->i32 {
     let Some(services)=(unsafe{services.as_ref()}) else{return -1;};
     let result=services.host.lock().map_err(|_|"service host mutex poisoned".to_string()).and_then(|mut host|host.input_event(kind,code,value,value2));
-    match result {Ok(())=>{clear_error(services);0}Err(error)=>{let code=if error=="input text ring is full"{-2}else{-1};set_error(services,error);code}}
+    match result {Ok(())=>{clear_error();0}Err(error)=>{let code=if error=="input text ring is full"{-2}else{-1};set_error(error);code}}
 }
 /// Store the render/input viewport.  The cached size is used when the engine
 /// later calls `wasm_input_publish_js`; an already-bound block is updated now.
@@ -383,7 +404,7 @@ pub unsafe extern "C" fn gta_native_services_input(services:*mut Services,kind:i
 pub unsafe extern "C" fn gta_native_services_viewport(services:*mut Services,width:u32,height:u32)->i32 {
     let Some(services)=(unsafe{services.as_ref()}) else{return -1;};
     let result=services.host.lock().map_err(|_|"service host mutex poisoned".to_string()).and_then(|mut host|host.set_viewport(width,height));
-    match result {Ok(())=>{clear_error(services);0}Err(error)=>{set_error(services,error);-1}}
+    match result {Ok(())=>{clear_error();0}Err(error)=>{set_error(error);-1}}
 }
 /// Move whole engine output lines, newline-separated and NUL-terminated, into
 /// `out`; lines that do not fit stay queued. Returns the bytes written.
@@ -404,5 +425,3 @@ pub unsafe extern "C" fn gta_native_services_data_bytes(services:*mut Services)-
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta_native_services_destroy(services:*mut Services) {if !services.is_null(){unsafe{drop(Box::from_raw(services));}}}
-
-

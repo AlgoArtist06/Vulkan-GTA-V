@@ -66,5 +66,3 @@ impl BackingSpace {
         self.largest_free = self.free.iter().map(|range| range.end - range.start).max().unwrap_or(0);
     }
 }
-
-

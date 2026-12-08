@@ -29,5 +29,3 @@ impl WorkerHealth {
         Ok(())
     }
 }
-
-

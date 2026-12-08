@@ -2370,5 +2370,3 @@ fn local_mktime(input: (i32, i32, i32, i32, i32, i32, i32)) -> Result<(i64, Time
     });
     Ok(matches[0])
 }
-
-

@@ -1068,5 +1068,3 @@ impl Default for CompactTouchLayout {
         }
     }
 }
-
-

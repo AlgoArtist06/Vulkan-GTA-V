@@ -7,4 +7,3 @@ pub(crate) fn pack(words: &[u32]) -> Result<Vec<u8>, String> {
     for (i, word) in words.iter().enumerate() { result[i*16..i*16+4].copy_from_slice(&word.to_le_bytes()); }
     Ok(result)
 }
-

@@ -18,6 +18,9 @@
 #else
 #define PROP_VALUE_MAX 92
 static int __system_property_get(const char *name, char *value) { (void)name; value[0] = 0; return 0; }
+#define ANDROID_LOG_INFO 4
+#define ANDROID_LOG_ERROR 6
+#define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
 #endif
 #include <math.h>
 #include <pthread.h>
@@ -37,6 +40,10 @@ static int __system_property_get(const char *name, char *value) { (void)name; va
 #include <android/log.h>
 #include <android/native_window.h>
 #include <sys/prctl.h>
+#endif
+#ifdef __APPLE__
+/* Host tests: macOS names only the calling thread. */
+#define pthread_setname_np(thread, name) ((void)(thread), pthread_setname_np(name))
 #endif
 
 #define GTA_NATIVE_MAX_THREADS 128u
@@ -176,10 +183,25 @@ static bool gta_native_read_memory(long *available_mb, double *pressure) {
   return found;
 }
 
+/* PGO training builds (build_engine.py --pgo generate) link the LLVM profile runtime. The app is killed rather
+ * than exiting, so a thread writes the engine's counters to files/engine.profraw every 20 s. Normal builds lack
+ * the runtime: these weak symbols are then null and no thread starts. */
+extern int __llvm_profile_write_file(void) __attribute__((weak));
+extern void __llvm_profile_set_filename(const char *name) __attribute__((weak));
+
+static void *gta_native_profile_writer(void *opaque) {
+  (void)opaque;
+  for (;;) {
+    sleep(20);
+    (void)__llvm_profile_write_file();
+  }
+  return NULL;
+}
+
 static void *gta_native_memory_governor(void *opaque) {
   (void)opaque;
   (void)pthread_setname_np(pthread_self(), "gta-mem-governor");
-  const uint64_t ceiling = gta_native_streaming_memory_bytes, floor_bytes = 768ull << 20;
+  const uint64_t ceiling = __atomic_load_n(&gta_native_streaming_memory_bytes, __ATOMIC_RELAXED), floor_bytes = 768ull << 20;
   const uint64_t step_down = 256ull << 20, step_up = 128ull << 20;
   uint64_t budget = ceiling;
   int calm_seconds = 0, since_change = 0;
@@ -322,7 +344,7 @@ static uint64_t gta_native_memory_size(const wasm_rt_shared_memory_t *memory) {
  * staying dirty in RAM or zram (a browser heap never shrinks). The buddy heap keeps its bookkeeping in a separate
  * node table and the renderer copies resource data at emit time, so nothing reads a freed block; its next owner gets
  * zero pages. Measured: anonymous RAM plus swap -478 MiB (buddy heaps) and -20 MiB (dlmalloc) over the 3-iteration
- * memory benchmark. */
+ * benchmark (evidence/memory-hillclimb-2026-10-19, M1 and M8). */
 void gta_native_release_freed(wasm_rt_shared_memory_t *memory, uint64_t address, uint64_t size) {
   if (size < 65536u || address > gta_native_memory_size(memory) || size > gta_native_memory_size(memory) - address) return;
   const uintptr_t page = (uintptr_t)getpagesize();
@@ -549,7 +571,12 @@ static void gta_native_arm_mailbox(GtaNativeThread *thread, uint64_t pointer) {
       !gta_native_guest_store_u32(thread->session, waiting_address, 1u)) {
     gta_native_fail(thread, "mailbox pthread record is outside guest memory");
   }
-  thread->pthread_ptr = pointer;
+  /* Other threads read it under the session mutex (find_thread, notify_waiters); every pump re-arms the same record. */
+  if (thread->pthread_ptr != pointer) {
+    (void)pthread_mutex_lock(&thread->session->mutex);
+    thread->pthread_ptr = pointer;
+    (void)pthread_mutex_unlock(&thread->session->mutex);
+  }
 }
 
 static void gta_native_proxy_request_destroy(GtaNativeProxyRequest *request) {
@@ -939,6 +966,7 @@ static double gta_native_proxy_receive(GtaNativeThread *thread,
     uint64_t base;
     if (__builtin_mul_overflow((uint64_t)i, 16ull, &base) ||
         __builtin_add_overflow(arguments_address, base, &base)) {
+      gta_native_proxy_request_destroy(request);
       gta_native_fail(thread, "proxy argument address overflows");
     }
     uint64_t kind;
@@ -1150,7 +1178,9 @@ static uint64_t gta_native_dispatch_root(GtaNativeThread *thread,
   }
   if (strcmp(name, "env._emscripten_init_main_thread_js") == 0) {
     if (argc < 1u || args[0] == 0u) gta_native_fail(thread, "main pthread pointer is invalid");
+    (void)pthread_mutex_lock(&session->mutex);
     thread->pthread_ptr = args[0];
+    (void)pthread_mutex_unlock(&session->mutex);
     w2c_gta5__native_0x5Femscripten_thread_init(thread->instance, args[0], 0u,
                                                 1u, 1u, 1048576u, 0u);
     (void)w2c_gta5__native_0x5Femscripten_tls_init(thread->instance);
@@ -1508,13 +1538,6 @@ static void gta_native_thread_run(GtaNativeThread *thread) {
   uint32_t argc = 12u;
   /* `adb shell setprop debug.gta5.args "-wasmtestdrive"`: extra engine flags
    * (the engine's scripted walk/drive/flight tests) without a rebuild. */
-  char vram[PROP_VALUE_MAX];
-  gta_native_eager_resource_release =
-      (__system_property_get("debug.gta5.eager_release", vram) > 0 && strcmp(vram, "1") == 0);
-  if (__system_property_get("debug.gta5.vram_mb", vram) > 0 && atoll(vram) >= 256)
-    gta_native_video_memory_bytes = (uint64_t)atoll(vram) << 20;
-  if (__system_property_get("debug.gta5.stream_mb", vram) > 0 && atoll(vram) >= 256)
-    gta_native_streaming_memory_bytes = (uint64_t)atoll(vram) << 20;
   static char extra[PROP_VALUE_MAX];
   if (__system_property_get("debug.gta5.args", extra) > 0) {
     char *cursor = NULL;
@@ -1753,6 +1776,21 @@ int gta_native_session_boot(GtaNativeSession *session) {
   session->main_thread = main_thread;
   session->active_threads = 1u;
   session->state = GTA_NATIVE_SESSION_BOOTING;
+  /* Before any engine or governor thread starts, so every reader sees the configured values. */
+  char vram[PROP_VALUE_MAX];
+  gta_native_eager_resource_release =
+      (__system_property_get("debug.gta5.eager_release", vram) > 0 && strcmp(vram, "1") == 0);
+  if (__system_property_get("debug.gta5.vram_mb", vram) > 0 && atoll(vram) >= 256)
+    gta_native_video_memory_bytes = (uint64_t)atoll(vram) << 20;
+  if (__system_property_get("debug.gta5.stream_mb", vram) > 0 && atoll(vram) >= 256)
+    gta_native_streaming_memory_bytes = (uint64_t)atoll(vram) << 20;
+  if (__llvm_profile_write_file && __llvm_profile_set_filename) {
+    static char profile_path[4096];
+    snprintf(profile_path, sizeof profile_path, "%s/../engine.profraw", session->save_root);
+    __llvm_profile_set_filename(profile_path);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, gta_native_profile_writer, NULL) == 0) (void)pthread_detach(thread);
+  }
   int error = gta_native_spawn(&main_thread->native, main_thread);
   char governor[PROP_VALUE_MAX], residency[PROP_VALUE_MAX];
   bool coordinated = __system_property_get("debug.gta5.residency", residency) > 0 && strcmp(residency, "1") == 0;
@@ -1964,9 +2002,10 @@ int gta_native_session_surface(GtaNativeSession *session, void *window,
   int result = 0;
   if (width && height) {
     /* The engine renders at `debug.gta5.scale_pct` percent of the window; the compositor scales the
-     * smaller back buffer up to the window. The default is 75, the user's choice on 2026-10-17 (up from
-     * 50, which cut GPU work per frame from 18.0 to 9.4 Mcycles and graphics memory by about 300 MB on High). */
-    enum { GTA_DEFAULT_SCALE_PCT = 75 };
+     * smaller back buffer up to the window. The default is 100, the user's choice on 2026-11-17 (up from
+     * 75, chosen on 2026-10-17; 50 had cut GPU work per frame from 18.0 to 9.4 Mcycles and graphics
+     * memory by about 300 MB on High). */
+    enum { GTA_DEFAULT_SCALE_PCT = 100 };
     char scale[PROP_VALUE_MAX];
     long percent = __system_property_get("debug.gta5.scale_pct", scale) > 0 ? atol(scale) : GTA_DEFAULT_SCALE_PCT;
     if (percent < 25 || percent > 100) percent = GTA_DEFAULT_SCALE_PCT;

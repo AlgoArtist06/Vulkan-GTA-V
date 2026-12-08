@@ -450,7 +450,8 @@ public final class MainActivity extends Activity {
         }
         startupExecutor.shutdownNow();
         super.onDestroy();
-        // The engine keeps process-wide state; the next launch starts it in a fresh process.
-        if (engineExited) android.os.Process.killProcess(android.os.Process.myPid());
+        // The engine keeps process-wide state and its worker threads cannot be stopped (destroy keeps a session
+        // whose threads still run): a second session in this process would run beside it. The next launch starts fresh.
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 }

@@ -81,5 +81,3 @@ pub fn blit_region(source: [u32; 2], target: [u32; 2], viewport: Option<[f32; 6]
     }
     Some(MovieBlit { source: src, target: [[lo[0] as i32, lo[1] as i32, 0], [hi[0] as i32, hi[1] as i32, 1]] })
 }
-
-

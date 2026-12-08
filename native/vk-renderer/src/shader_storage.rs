@@ -63,5 +63,3 @@ fn mask_comments(source: &str) -> Result<String, String> {
     }
     String::from_utf8(bytes).map_err(|error| format!("WGSL comment masking: {error}"))
 }
-
-

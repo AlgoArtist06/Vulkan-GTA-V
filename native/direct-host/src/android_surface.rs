@@ -8,7 +8,7 @@
 use std::{ffi::c_void, fmt, ptr::NonNull};
 
 #[repr(C)]
-struct ANativeWindow {
+pub(crate) struct ANativeWindow {
     _private: [u8; 0],
 }
 
@@ -35,7 +35,8 @@ unsafe extern "C" {
         env: *mut jni::sys::JNIEnv,
         surface: jobject,
     ) -> *mut ANativeWindow;
-    fn ANativeWindow_release(window: *mut ANativeWindow);
+    pub(crate) fn ANativeWindow_acquire(window: *mut ANativeWindow);
+    pub(crate) fn ANativeWindow_release(window: *mut ANativeWindow);
 }
 
 /// The Java surface state visible to the renderer integration.
@@ -627,5 +628,3 @@ pub extern "system" fn Java_com_algoartist_gta5native_NativeSurfaceView_nativeDe
         throw_surface_error(&mut env, error);
     }
 }
-
-

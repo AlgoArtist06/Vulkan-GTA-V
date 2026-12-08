@@ -206,5 +206,3 @@ fn persist(pending: PendingWrite) -> std::io::Result<()> {
     if result.is_err() { let _ = fs::remove_file(&temporary); }
     result
 }
-
-

@@ -61,7 +61,7 @@ impl NativeSurface {
         #[cfg(target_os = "android")]
         unsafe { ANativeWindow_acquire(window.as_ptr()) };
         let info = vk::AndroidSurfaceCreateInfoKHR::default().window(window.as_ptr().cast());
-        let surface = unsafe { gpu.android_surface_fn.create_android_surface(&info, Some(callbacks())) }.map_err(|error| {
+        let surface = unsafe { gpu.android_surface_fn.create_android_surface(&info, callbacks()) }.map_err(|error| {
             #[cfg(target_os = "android")]
             unsafe { ANativeWindow_release(window.as_ptr()) };
             SurfaceError::Create(error.to_string())
@@ -115,18 +115,18 @@ impl NativeSurface {
         let info = vk::SwapchainCreateInfoKHR::default().surface(self.surface).min_image_count(count).image_format(format).image_color_space(color_space)
             .image_extent(vk::Extent2D { width, height }).image_array_layers(1).image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE).pre_transform(transform).composite_alpha(alpha).present_mode(mode).clipped(true).old_swapchain(old);
-        let swapchain = unsafe { gpu.swapchain_fn.create_swapchain(&info, Some(callbacks())) }.map_err(|e| SurfaceError::Create(e.to_string()))?;
+        let swapchain = unsafe { gpu.swapchain_fn.create_swapchain(&info, callbacks()) }.map_err(|e| SurfaceError::Create(e.to_string()))?;
         self.destroy_swapchain(gpu, old);
         self.swapchain = swapchain;
         self.images = unsafe { gpu.swapchain_fn.get_swapchain_images(swapchain) }.map_err(error)?;
         self.format = format;
         self.extent = vk::Extent2D { width, height };
         for _ in 0..=self.images.len() {
-            let semaphore = unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), Some(callbacks())) }.map_err(error)?;
+            let semaphore = unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), callbacks()) }.map_err(error)?;
             self.acquired.push((semaphore, 0));
         }
         for _ in 0..self.images.len() {
-            self.rendered.push(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), Some(callbacks())) }.map_err(error)?);
+            self.rendered.push(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), callbacks()) }.map_err(error)?);
         }
         crate::renderer::log_line(&format!("swapchain {width}x{height} {format:?} {mode:?}, {} images", self.images.len()));
         Ok(())
@@ -165,9 +165,9 @@ impl NativeSurface {
 
     fn destroy_swapchain(&mut self, gpu: &Gpu, swapchain: vk::SwapchainKHR) {
         unsafe {
-            for (semaphore, _) in self.acquired.drain(..) { gpu.device.destroy_semaphore(semaphore, Some(callbacks())); }
-            for semaphore in self.rendered.drain(..) { gpu.device.destroy_semaphore(semaphore, Some(callbacks())); }
-            if swapchain != vk::SwapchainKHR::null() { gpu.swapchain_fn.destroy_swapchain(swapchain, Some(callbacks())); }
+            for (semaphore, _) in self.acquired.drain(..) { gpu.device.destroy_semaphore(semaphore, callbacks()); }
+            for semaphore in self.rendered.drain(..) { gpu.device.destroy_semaphore(semaphore, callbacks()); }
+            if swapchain != vk::SwapchainKHR::null() { gpu.swapchain_fn.destroy_swapchain(swapchain, callbacks()); }
         }
         self.images.clear();
         self.next = 0;
@@ -177,7 +177,7 @@ impl NativeSurface {
     pub(crate) fn destroy(mut self, gpu: &Gpu) {
         let swapchain = std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null());
         self.destroy_swapchain(gpu, swapchain);
-        unsafe { gpu.surface_fn.destroy_surface(self.surface, Some(callbacks())) };
+        unsafe { gpu.surface_fn.destroy_surface(self.surface, callbacks()) };
         #[cfg(target_os = "android")]
         unsafe { ANativeWindow_release(self.window.as_ptr()) };
     }
@@ -198,5 +198,3 @@ fn surface_format(formats: &[vk::Format], srgb: bool) -> Option<vk::Format> {
         .or_else(|| formats.iter().copied().find(|f| is_srgb(f) == srgb))
         .or_else(|| formats.first().copied())
 }
-
-

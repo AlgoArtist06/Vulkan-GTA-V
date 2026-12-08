@@ -47,7 +47,7 @@ const TEXTURE_EVICT_CHUNK: u64 = 4 << 20;
 const TEXTURE_EVICT_MIN_BYTES: u64 = 512 << 10;
 const TEXTURE_BACKING_LIMIT: u64 = 1 << 30;
 /// The null D3D11 layer's storage counters in guest memory (this game.wasm build): CPU storage live bytes,
-/// resource count, peak bytes, upload shadow bytes, each a u64.
+/// resource count, peak bytes, upload shadow bytes, each a u64 (evidence/loop-2026-10-13/re/heap2/report.md).
 const NULL_D3D_STORAGE_COUNTERS: usize = 8_324_208;
 /// Timestamps per frame slot for `debug.gta5.pass_profile`: two per render pass.
 const PROFILE_QUERIES: u32 = 1024;
@@ -99,7 +99,12 @@ impl Hasher for IdHasher {
         x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         x ^ (x >> 31)
     }
-    fn write(&mut self, bytes: &[u8]) { for byte in bytes { self.0 = (self.0.rotate_left(5) ^ u64::from(*byte)).wrapping_mul(0x51_7cc1_b727_220a_95); } }
+    // Eight bytes per step: pipeline keys hash ~120 bytes of u32 arrays on every draw (3.2% of the worker byte by byte).
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words { self.write_u64(u64::from_le_bytes(word.try_into().expect("8 bytes"))); }
+        for byte in words.remainder() { self.0 = (self.0.rotate_left(5) ^ u64::from(*byte)).wrapping_mul(0x51_7cc1_b727_220a_95); }
+    }
     fn write_u32(&mut self, value: u32) { self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(0x51_7cc1_b727_220a_95); }
     fn write_u64(&mut self, value: u64) { self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7cc1_b727_220a_95); }
     fn write_usize(&mut self, value: usize) { self.write_u64(value as u64); }
@@ -279,7 +284,7 @@ impl TextureResource {
             .mip_levels(self.mip_levels).array_layers(self.layers()).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage).flags(flags).sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         if !self.views.is_empty() { create = create.push_next(&mut formats); }
-        unsafe { device.create_image(&create, Some(callbacks())) }.map_err(vk_error("recreate evicted image"))
+        unsafe { device.create_image(&create, callbacks()) }.map_err(vk_error("recreate evicted image"))
     }
     fn layers(&self) -> u32 { if self.dimension == vk::ImageType::TYPE_3D { 1 } else { self.depth_or_layers } }
     fn mip_extent(&self, mip: u32) -> (u32, u32, u32) {
@@ -309,6 +314,9 @@ struct Compiled {
     source: Option<String>,
     reflection: Rc<ShaderReflection>,
     module: vk::ShaderModule,
+    /// DXVK's module for the same shader (`debug.gta5.shader_path=dxvk`); a pipeline uses it only when both of
+    /// its stages have one, because the two stages' interfaces follow D3D registers.
+    dxvk: Option<vk::ShaderModule>,
     constants: Option<(vk::Buffer, Allocation)>,
     pack: Option<Rc<[PackMember]>>,
     pack_size: u64,
@@ -351,7 +359,7 @@ impl QuerySlots {
         if self.next / self.count >= self.pools.len() as u32 {
             if self.pools.len() >= 16 { return Err(RendererError::Vulkan("too many unpublished GPU queries".into())); }
             let create = vk::QueryPoolCreateInfo::default().query_type(self.kind).query_count(self.count);
-            let pool = unsafe { device.create_query_pool(&create, Some(callbacks())) }.map_err(vk_error("grow query pool"))?;
+            let pool = unsafe { device.create_query_pool(&create, callbacks()) }.map_err(vk_error("grow query pool"))?;
             unsafe { device.reset_query_pool(pool, 0, self.count) };
             self.pools.push(pool);
         }
@@ -539,6 +547,39 @@ struct PendingClear { color: Option<[f32; 4]>, depth: Option<f32>, stencil: Opti
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PassKey { colors: [Option<(u32, u32, u32, vk::Format)>; 8], color_count: usize, depth: Option<(u32, u32, u32, u32)>, extent: (u32, u32) }
 
+/// One attachment of a classic render pass. Passes are classic, with cached VkRenderPass and VkFramebuffer objects:
+/// on Adreno, beginning 100 dynamic-rendering passes and resetting their command pool cost 3.8 ms per frame against
+/// 0.7 ms (examples/pass_probe.rs; evidence/worker-hillclimb-2026-10-21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AttachmentOps { format: vk::Format, samples: u32, layout: vk::ImageLayout, load: vk::AttachmentLoadOp, store: vk::AttachmentStoreOp, stencil_load: vk::AttachmentLoadOp, stencil_store: vk::AttachmentStoreOp }
+
+impl AttachmentOps {
+    /// Layouts and load/store ops do not affect render pass compatibility: pipelines and framebuffers use these.
+    fn compatible(format: vk::Format, samples: u32, depth: bool) -> Self {
+        let layout = if depth { vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL };
+        Self { format, samples, layout, load: vk::AttachmentLoadOp::LOAD, store: vk::AttachmentStoreOp::STORE, stencil_load: vk::AttachmentLoadOp::LOAD, stencil_store: vk::AttachmentStoreOp::STORE }
+    }
+}
+
+/// A render pass with one subpass: colour slots (unbound ones unused) and an optional depth attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RenderPassKey { colors: [Option<AttachmentOps>; 8], color_count: usize, depth: Option<AttachmentOps> }
+
+impl RenderPassKey {
+    fn compatible(&self) -> Self {
+        let plain = |depth| move |ops: Option<AttachmentOps>| ops.map(|ops| AttachmentOps::compatible(ops.format, ops.samples, depth));
+        Self { colors: self.colors.map(plain(false)), color_count: self.color_count, depth: plain(true)(self.depth) }
+    }
+
+    /// The bound attachments in attachment-index order: colours by slot, then depth.
+    fn attachments(&self) -> impl Iterator<Item = AttachmentOps> + '_ {
+        self.colors[..self.color_count].iter().flatten().chain(self.depth.iter()).copied()
+    }
+}
+
+/// A framebuffer: the compatible render pass, the attachment views in attachment-index order, and the extent.
+type FramebufferKey = (vk::RenderPass, [vk::ImageView; 9], (u32, u32));
+
 #[derive(Default)]
 struct Bound {
     pipeline: Option<u64>,
@@ -696,21 +737,13 @@ impl Ring {
 #[derive(Default)]
 struct Garbage {
     items: VecDeque<(u64, Trash)>,
-    /// `debug.gta5.buffer_pool` (A/B switch): retired engine buffers wait here, by usage and size, for the next
-    /// CreateBuffer of the same shape instead of being destroyed; a new buffer then skips vkCreateBuffer and the
-    /// allocator's free-list search. Bounded by BUFFER_POOL_BYTES.
-    pooling: bool,
-    pool: FastMap<(u32, u64), Vec<(vk::Buffer, Allocation)>>,
-    pool_bytes: u64,
 }
-
-const BUFFER_POOL_BYTES: u64 = 16 << 20;
 
 enum Trash {
     Buffer(vk::Buffer, Allocation),
-    Reusable(vk::BufferUsageFlags, u64, vk::Buffer, Allocation),
     Image(vk::Image, Allocation),
     View(vk::ImageView),
+    Framebuffer(vk::Framebuffer),
     Pipeline(vk::Pipeline),
     Module(vk::ShaderModule),
     Sampler(vk::Sampler),
@@ -720,17 +753,6 @@ impl Garbage {
     fn buffer(&mut self, value: u64, buffer: vk::Buffer, memory: Allocation) { self.items.push_back((value, Trash::Buffer(buffer, memory))); }
     fn push(&mut self, value: u64, trash: Trash) { self.items.push_back((value, trash)); }
 
-    fn reusable(&mut self, value: u64, usage: vk::BufferUsageFlags, size: u64, buffer: vk::Buffer, memory: Allocation) {
-        let trash = if self.pooling { Trash::Reusable(usage, size, buffer, memory) } else { Trash::Buffer(buffer, memory) };
-        self.items.push_back((value, trash));
-    }
-
-    fn take(&mut self, usage: vk::BufferUsageFlags, size: u64) -> Option<(vk::Buffer, Allocation)> {
-        let reused = self.pool.get_mut(&(usage.as_raw(), size))?.pop()?;
-        self.pool_bytes -= size;
-        Some(reused)
-    }
-
     fn collect(&mut self, gpu: &mut Gpu, all: bool) {
         let completed = gpu.completed;
         let mut keep = VecDeque::new();
@@ -739,28 +761,17 @@ impl Garbage {
             let device = &gpu.device;
             unsafe {
                 match trash {
-                    Trash::Buffer(buffer, memory) => { device.destroy_buffer(buffer, Some(callbacks())); gpu.free(memory); }
-                    Trash::Reusable(usage, size, buffer, memory) if !all && self.pool_bytes + size <= BUFFER_POOL_BYTES => {
-                        self.pool.entry((usage.as_raw(), size)).or_default().push((buffer, memory));
-                        self.pool_bytes += size;
-                    }
-                    Trash::Reusable(_, _, buffer, memory) => { device.destroy_buffer(buffer, Some(callbacks())); gpu.free(memory); }
-                    Trash::Image(image, memory) => { device.destroy_image(image, Some(callbacks())); gpu.free(memory); }
-                    Trash::View(view) => device.destroy_image_view(view, Some(callbacks())),
-                    Trash::Pipeline(pipeline) => device.destroy_pipeline(pipeline, Some(callbacks())),
-                    Trash::Module(module) => device.destroy_shader_module(module, Some(callbacks())),
-                    Trash::Sampler(sampler) => device.destroy_sampler(sampler, Some(callbacks())),
+                    Trash::Buffer(buffer, memory) => { device.destroy_buffer(buffer, callbacks()); gpu.free(memory); }
+                    Trash::Image(image, memory) => { device.destroy_image(image, callbacks()); gpu.free(memory); }
+                    Trash::View(view) => device.destroy_image_view(view, callbacks()),
+                    Trash::Framebuffer(framebuffer) => device.destroy_framebuffer(framebuffer, callbacks()),
+                    Trash::Pipeline(pipeline) => device.destroy_pipeline(pipeline, callbacks()),
+                    Trash::Module(module) => device.destroy_shader_module(module, callbacks()),
+                    Trash::Sampler(sampler) => device.destroy_sampler(sampler, callbacks()),
                 }
             }
         }
         self.items = keep;
-        if all {
-            for (buffer, memory) in self.pool.drain().flat_map(|(_, buffers)| buffers) {
-                unsafe { gpu.device.destroy_buffer(buffer, Some(callbacks())) };
-                gpu.free(memory);
-            }
-            self.pool_bytes = 0;
-        }
     }
 }
 
@@ -774,8 +785,11 @@ struct Slot {
     used: usize,
     descriptor_pools: Vec<vk::DescriptorPool>,
     descriptor_pool: usize,
-    /// Sets written this slot, by layout and contents: identical bindings reuse one.
-    sets: FastMap<(vk::DescriptorSetLayout, Vec<(u32, vk::DescriptorType, Descriptor)>), vk::DescriptorSet>,
+    /// Sets written this slot, by layout and a hash of their contents (kept in `set_contents` at start..start+len):
+    /// identical bindings reuse one. No allocation per set, and clearing frees nothing (the per-set key vectors
+    /// cost 5.7% of the worker in malloc and free).
+    sets: FastMap<(vk::DescriptorSetLayout, u64), (vk::DescriptorSet, u32, u32)>,
+    set_contents: Vec<(u32, vk::DescriptorType, Descriptor)>,
     /// Constant-pack sets by layout and each stage's (ring buffer, range): looked up on most draws without allocating.
     pack_sets: FastMap<(vk::DescriptorSetLayout, [Option<(vk::Buffer, u64)>; 2]), vk::DescriptorSet>,
     submits: u32,
@@ -911,10 +925,23 @@ pub(crate) fn debug_switch(name: &str, default: bool) -> bool {
 }
 
 /// A numeric Android system property (`adb shell setprop debug.gta5.<name> N`), read at startup.
-/// Frames per second the renderer presents at most (`debug.gta5.fps_cap`, 0 = uncapped). 60 by default, the
-/// user's choice on 2026-10-15: it stops menus and loading screens running at 90-260 FPS (an uncapped menu took
+/// Frames per second the renderer presents at most (`debug.gta5.fps_cap`, 0 = uncapped). 90 by default, the
+/// user's choice on 2026-10-21 (60 from 2026-10-15): it stops menus running at 90-260 FPS (an uncapped menu took
 /// the phone from 41 to 48.5 C) while leaving gameplay frames free; slower frames are never held back.
-const DEFAULT_FPS_CAP: u32 = 60;
+const DEFAULT_FPS_CAP: u32 = 90;
+
+const DISPLAY_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// The display refresh rate to ask for, given the frame cap and the frame rate achieved over the last window.
+/// A display refreshing faster than frames arrive shows nothing new but costs panel and memory-bandwidth power,
+/// which the thermal controller takes from the GPU: asking for 60 Hz under the 90 cap while gameplay ran ~30 FPS
+/// raised the 44 C plateau GPU clock 7.3% and FPS 3.8% (evidence/clock-hillclimb-2026-10-21, H8).
+fn display_rate(cap_hz: u32, achieved: f64, current: u32) -> u32 {
+    if cap_hz == 0 || cap_hz <= 60 { cap_hz }
+    else if achieved < 55.0 { 60 }
+    else if achieved > 62.0 { cap_hz }
+    else { current }
+}
 
 fn frame_interval() -> Option<Duration> {
     Some(debug_number("fps_cap").unwrap_or(DEFAULT_FPS_CAP)).filter(|fps| *fps > 0).map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
@@ -924,7 +951,7 @@ fn debug_number(name: &str) -> Option<u32> {
     debug_string(name)?.parse().ok()
 }
 
-fn debug_string(name: &str) -> Option<String> {
+pub(crate) fn debug_string(name: &str) -> Option<String> {
     #[cfg(target_os = "android")]
     {
         unsafe extern "C" { fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32; }
@@ -1080,6 +1107,9 @@ pub struct NativeRenderer {
     next_pipeline_id: u64,
     compute_pipelines: FastMap<(u32, Vec<(u32, vk::Format)>), Rc<ComputePipeline>>,
     views: FastMap<(u32, ViewKey), vk::ImageView>,
+    render_passes: FastMap<RenderPassKey, vk::RenderPass>,
+    /// Dropped with any of their views.
+    framebuffers: FastMap<FramebufferKey, vk::Framebuffer>,
     /// Comparison reads of float textures through a depth copy: (proxy texture id, source generation).
     depth_proxies: FastMap<u32, (u32, u64)>,
     /// Float reads of 32-bit depth through an R32F copy, as the wgpu path did: (proxy id, source generation).
@@ -1122,6 +1152,9 @@ pub struct NativeRenderer {
     /// Per-stage descriptor sets resolved for the current bindings, reused until something they depend on changes.
     stage_cache: [Option<StageCache>; 2],
     draw_scratch: DrawScratch,
+    /// A descriptor-set contents list a cache hit handed back, for the next stage to fill.
+    descriptor_contents: Vec<(u32, vk::DescriptorType, Descriptor)>,
+    rec: crate::recorder::Recorder,
     /// Bumped when a stage's textures, samplers, UAVs or shader change.
     stage_epoch: [u64; 3],
     /// Bumped when any object is destroyed, a clear is queued, a depth-proxy source is written,
@@ -1154,8 +1187,14 @@ pub struct NativeRenderer {
     /// `debug.gta5.pass_profile` totals since the last FPS line: GPU ns and pass count by pass shape, and frames read.
     pass_times: FastMap<String, (u64, u32)>,
     pass_frames: u32,
+    /// `debug.gta5.pass_profile`: draws and vertices by (pass shape, VS hash, PS hash) since the last FPS line.
+    pass_pairs: FastMap<(String, String, String), (u32, u64)>,
     /// The frame rate last told to the window (`set_frame_rate`), if any.
     voted_fps: Option<u32>,
+    /// Refresh rate to ask for: 60 Hz while frames come slower than ~55 FPS, the cap above ~62 (`display_rate`).
+    display_hz: Option<u32>,
+    /// Start of the current frame-rate window and presents counted in it.
+    display_window: (Instant, u32),
     /// The dump frame's lines go to `dump-<frame>.log` beside the pipeline cache: logcat drops lines at this rate.
     dump_out: RefCell<Option<std::io::BufWriter<std::fs::File>>>,
     frames_since_world: u32,
@@ -1168,6 +1207,8 @@ pub struct NativeRenderer {
     split_after: Option<String>,
     /// `debug.gta5.skip_ps`: skip draws whose pixel shader label contains it (diagnostic).
     skip_ps: Option<String>,
+    /// `debug.gta5.shader_path=dxvk`: shaders with a shipped DXVK module use it (see `dxvk_spirv`).
+    dxvk_shaders: bool,
     split_pending: bool,
     /// Target to copy at the next draw, and the copy that Present shows.
     snapshot_source: Option<u32>,
@@ -1188,16 +1229,16 @@ impl NativeRenderer {
             let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None) }
                 .map_err(vk_error("vkCreateCommandPool"))?;
             let profile = if debug_switch("pass_profile", false) && gpu.host_query_reset {
-                let pool = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROFILE_QUERIES), Some(callbacks())) }.map_err(vk_error("pass profile query pool"))?;
+                let pool = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROFILE_QUERIES), callbacks()) }.map_err(vk_error("pass profile query pool"))?;
                 unsafe { device.reset_query_pool(pool, 0, PROFILE_QUERIES) };
                 Some(PassProfile { pool, keys: Vec::new() })
             } else { None };
-            slots.push(Slot { pool, buffers: Vec::new(), used: 0, descriptor_pools: Vec::new(), descriptor_pool: 0, sets: FastMap::default(), pack_sets: FastMap::default(), submits: 0, last: 0, profile });
+            slots.push(Slot { pool, buffers: Vec::new(), used: 0, descriptor_pools: Vec::new(), descriptor_pool: 0, sets: FastMap::default(), set_contents: Vec::new(), pack_sets: FastMap::default(), submits: 0, last: 0, profile });
         }
         let mut layouts = LayoutCache::default();
         let empty_set = layouts.set_layout(&device, Vec::new()).map_err(RendererError::Vulkan)?;
-        let occlusion = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(OCCLUSION_SLOTS), Some(callbacks())) }.map_err(vk_error("occlusion query pool"))?;
-        let timestamps = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(256), Some(callbacks())) }.map_err(vk_error("timestamp query pool"))?;
+        let occlusion = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(OCCLUSION_SLOTS), callbacks()) }.map_err(vk_error("occlusion query pool"))?;
+        let timestamps = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(256), callbacks()) }.map_err(vk_error("timestamp query pool"))?;
         if gpu.host_query_reset {
             unsafe { device.reset_query_pool(occlusion, 0, OCCLUSION_SLOTS); device.reset_query_pool(timestamps, 0, 256); }
         }
@@ -1208,8 +1249,8 @@ impl NativeRenderer {
         let dummy_compare_sampler = create_sampler(&gpu, &[0x95, 3, 3, 3, 0, 1, 8]).map_err(RendererError::Vulkan)?;
         let pipeline_cache_path = shader_dir.and_then(Path::parent).map(|dir| dir.join("vk-pipeline-cache.bin"));
         let initial = pipeline_cache_path.as_ref().and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
-        let pipeline_cache = unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), Some(callbacks())) }
-            .or_else(|_| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), Some(callbacks())) })
+        let pipeline_cache = unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), callbacks()) }
+            .or_else(|_| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), callbacks()) })
             .map_err(vk_error("pipeline cache"))?;
         log_line(&format!("native Vulkan renderer on {:?}, driver {:#x}; pipeline cache {} KiB loaded; null descriptors {}",
             gpu.props.device_name_as_c_str().unwrap_or(c"?"), gpu.props.driver_version, initial.len() / 1024, gpu.null_descriptor));
@@ -1221,18 +1262,18 @@ impl NativeRenderer {
             pipeline_cache_path, pipeline_cache, pipeline_cache_dirty: 0, pipeline_cache_saved: Instant::now(),
             purge_heap: debug_switch("purge_heap", false), heap_purged_at: Instant::now(), layouts, empty_set, surface: None, report: ProcessReport::default(),
             world: WorldShown::default(), stats: FrameStats::default(), pipelines: FastMap::default(), next_pipeline_id: 0,
-            compute_pipelines: FastMap::default(), views: FastMap::default(), depth_proxies: FastMap::default(), float_proxies: FastMap::default(), float_proxy_enabled: debug_switch("depth_proxy", false), proxy_pipelines: [None; 2], stencil_green: debug_switch("stencil_green", true), zero_images: debug_switch("zero_images", true), zero_images_by_kind: FastMap::default(), pending_zero_uses: Vec::new(), next_internal_id: MAX_RESOURCE_ID + 1,
+            compute_pipelines: FastMap::default(), views: FastMap::default(), render_passes: FastMap::default(), framebuffers: FastMap::default(), depth_proxies: FastMap::default(), float_proxies: FastMap::default(), float_proxy_enabled: debug_switch("depth_proxy", false), proxy_pipelines: [None; 2], stencil_green: debug_switch("stencil_green", true), zero_images: debug_switch("zero_images", true), zero_images_by_kind: FastMap::default(), pending_zero_uses: Vec::new(), next_internal_id: MAX_RESOURCE_ID + 1,
             pending_clears: FastMap::default(), recording: None, slots, slot: 0,
             uniforms: Ring::new(vk::BufferUsageFlags::UNIFORM_BUFFER, UNIFORM_CHUNK), staging: Ring::new(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, STAGING_CHUNK),
-            garbage: Garbage { pooling: debug_switch("buffer_pool", false), ..Garbage::default() }, completions: VecDeque::new(),
+            garbage: Garbage::default(), completions: VecDeque::new(),
             occlusion: QuerySlots::new(occlusion, OCCLUSION_SLOTS, vk::QueryType::OCCLUSION),
             timestamps: QuerySlots::new(timestamps, 256, vk::QueryType::TIMESTAMP), active_query: None,
             last_pack: [None, None, None], zero_vertex, zero_vertex_memory: Some(zero_memory), dummy_sampler, dummy_compare_sampler, noted: HashSet::new(), payload: Vec::new(), nearest_samplers: FastMap::default(),
             frames_in_flight: if debug_switch("one_frame", false) { 1 } else { FRAMES_IN_FLIGHT },
-            dump_frame: debug_number("dump_frame").filter(|frame| *frame > 0), dump_in: debug_number("dump_in"), frame_interval: frame_interval(), paced_from: None, paced_total: Duration::ZERO, null_storage: [0; 4], engine_release_queue: 0, lazy_targets: debug_switch("lazy_targets", true), attach_probe: debug_number("attach_probe").unwrap_or(0), pass_times: FastMap::default(), pass_frames: 0, voted_fps: None, dump_out: RefCell::new(None), frames_since_world: 0,
+            dump_frame: debug_number("dump_frame").filter(|frame| *frame > 0), dump_in: debug_number("dump_in"), frame_interval: frame_interval(), paced_from: None, paced_total: Duration::ZERO, null_storage: [0; 4], engine_release_queue: 0, lazy_targets: debug_switch("lazy_targets", true), attach_probe: debug_number("attach_probe").unwrap_or(0), pass_times: FastMap::default(), pass_frames: 0, pass_pairs: FastMap::default(), voted_fps: None, display_hz: None, display_window: (Instant::now(), 0), dump_out: RefCell::new(None), frames_since_world: 0,
             texture_eviction: TextureEviction::new(shader_dir),
-            show_rt: None, dumping: false, split_after: None, skip_ps: None, split_pending: false, snapshot_source: None, shown_texture: None, probe: None,
-            stage_cache: [None, None], draw_scratch: DrawScratch::default(), stage_epoch: [0; 3], global_epoch: 0, vertex_inputs: FastMap::default(), device: Rc::new(device),
+            show_rt: None, dumping: false, split_after: None, skip_ps: None, dxvk_shaders: debug_string("shader_path").as_deref() == Some("dxvk"), split_pending: false, snapshot_source: None, shown_texture: None, probe: None,
+            stage_cache: [None, None], draw_scratch: DrawScratch::default(), descriptor_contents: Vec::new(), rec: crate::recorder::Recorder::new(device.clone(), if cfg!(test) { std::env::var_os("GTA5_RECORD_THREAD").is_some() } else { debug_switch("record_thread", true) }), stage_epoch: [0; 3], global_epoch: 0, vertex_inputs: FastMap::default(), device: Rc::new(device),
         })
     }
 
@@ -1399,7 +1440,7 @@ impl NativeRenderer {
             .dst_subresource(vk::ImageSubresourceLayers { aspect_mask:vk::ImageAspectFlags::COLOR,mip_level:target.mip,base_array_layer:target.slice,layer_count:1 })
             .dst_offsets(offsets(region.target));
         let filter=if self.gpu.linear_filterable(src_format) {vk::Filter::LINEAR}else{vk::Filter::NEAREST};
-        unsafe { self.gpu.device.cmd_blit_image(cb,src_raw,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dst_raw,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[copy],filter); }
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_blit_image(cb,src_raw,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dst_raw,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[copy],filter) });
         self.mark_written(target.texture);
         Ok(())
     }
@@ -1606,10 +1647,7 @@ impl NativeRenderer {
         // Draws and dispatches read constant buffers from their CPU shadow (packed constants): the GPU copy is made
         // only when a copy or readback first touches the buffer (sync_constant).
         let (raw, memory) = if bind == BIND_CONSTANT { (vk::Buffer::null(), Allocation::default()) } else {
-            match self.garbage.take(usage, aligned) {
-                Some(reused) => reused,
-                None => self.gpu.create_buffer("gta5 buffer", aligned, usage, MemoryLocation::CpuToGpu).map_err(RendererError::Vulkan)?,
-            }
+            self.gpu.create_buffer("gta5 buffer", aligned, usage, MemoryLocation::CpuToGpu).map_err(RendererError::Vulkan)?
         };
         let shadow = (bind & BIND_CONSTANT != 0).then(|| vec![0u8; size as usize]);
         let counter = if bind & BIND_UAV != 0 {
@@ -1684,21 +1722,22 @@ impl NativeRenderer {
         })();
         let cb = match prepared {
             Ok(cb) => cb,
-            Err(error) => { unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(allocation); return Err(error); }
+            Err(error) => { unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(allocation); return Err(error); }
         };
         let memory = match self.bind_texture_memory(raw) {
             Ok(memory) => memory,
-            Err(error) => { unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(allocation); return Err(error); }
+            Err(error) => { unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(allocation); return Err(error); }
         };
         let barriers: Vec<_> = backing.regions.iter().map(|r| vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::NONE).src_access_mask(vk::AccessFlags2::NONE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).image(raw)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: r.image_subresource.mip_level, level_count: 1, base_array_layer: r.image_subresource.base_array_layer, layer_count: 1 })).collect();
-        unsafe {
-            self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
-            self.gpu.device.cmd_copy_buffer_to_image(cb, buffer, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &backing.regions);
-        }
+        let regions = backing.regions.clone();
+        self.rec.call(cb, move |device, cb| unsafe {
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
+            device.cmd_copy_buffer_to_image(cb, buffer, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
+        });
         let value = self.recording_value();
         self.garbage.buffer(value, buffer, allocation);
         if let Some(Resource::Texture(texture)) = self.resources.get_mut(&id) {
@@ -1750,13 +1789,13 @@ impl NativeRenderer {
                     if !unchanged {
                         self.texture_eviction.cancelled += 1;
                         self.texture_eviction.release_backing(&pending.backing);
-                        unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(memory);
+                        unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(memory);
                         return Ok(());
                     }
                     if !memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
                         if let Err(error) = unsafe { self.gpu.device.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(memory.memory()).offset(0).size(vk::WHOLE_SIZE)]) } {
                             self.texture_eviction.release_backing(&pending.backing);
-                            unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(memory);
+                            unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(memory);
                             self.texture_eviction.errors += 1; self.texture_eviction.failed = true;
                             log_line(&format!("texture backup cancelled: invalidate {error}")); return Ok(());
                         }
@@ -1767,7 +1806,7 @@ impl NativeRenderer {
                         data.extend_from_slice(unsafe { std::slice::from_raw_parts(pointer.as_ptr() as *const u8, pending.backing.size as usize) });
                         Some(data)
                     });
-                    unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(memory);
+                    unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(memory);
                     let Some(data) = data else {
                         self.texture_eviction.release_backing(&pending.backing);
                         self.texture_eviction.errors += 1; self.texture_eviction.failed = true;
@@ -1803,14 +1842,14 @@ impl NativeRenderer {
                                 }
                             };
                             self.global_epoch += 1;
-                            for slot in &mut self.slots { slot.sets.clear(); }
+                            for slot in &mut self.slots { slot.sets.clear(); slot.set_contents.clear(); }
                             self.drop_texture_views(pending.id, 0);
-                            self.garbage.collect(&mut self.gpu, false);
+                            self.collect_garbage(false);
                             if let Some(Resource::Texture(texture)) = self.resources.get_mut(&pending.id) {
                                 let memory = texture.memory.take().expect("resident backup source");
                                 self.texture_eviction.released += memory.size();
                                 self.texture_eviction.evicted += 1;
-                                unsafe { self.gpu.device.destroy_image(texture.raw, Some(callbacks())) }; self.gpu.free(memory);
+                                unsafe { self.gpu.device.destroy_image(texture.raw, callbacks()) }; self.gpu.free(memory);
                                 texture.raw = raw;
                                 texture.layouts.fill(vk::ImageLayout::UNDEFINED);
                                 pending.backing.evicted_at = self.recording_value();
@@ -1855,18 +1894,19 @@ impl NativeRenderer {
             let texture = self.texture(Opcode::CreateTexture, id)?;
             let (serial, generation) = (texture.use_serial, texture.generation);
             // All fallible preparation finishes before commands reference this buffer.
-            unsafe {
-                self.gpu.device.cmd_copy_image_to_buffer(cb, texture.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &backing.regions);
+            let (raw, regions) = (texture.raw, backing.regions.clone());
+            self.rec.call(cb, move |device, cb| unsafe {
+                device.cmd_copy_image_to_buffer(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &regions);
                 let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
-                self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier));
-            }
+                device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier));
+            });
             Ok((serial, generation, self.recording_value()))
         })();
         let (serial, generation, value) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                unsafe { self.gpu.device.destroy_buffer(buffer, Some(callbacks())) }; self.gpu.free(memory);
+                unsafe { self.gpu.device.destroy_buffer(buffer, callbacks()) }; self.gpu.free(memory);
                 self.texture_eviction.release_backing(&backing);
                 return Err(error);
             }
@@ -1910,13 +1950,13 @@ impl NativeRenderer {
             .mip_levels(mip_levels).array_layers(layers).samples(vk::SampleCountFlags::from_raw(samples)).tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage).flags(flags).sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         if !family.is_empty() { create = create.push_next(&mut list); }
-        let raw = unsafe { self.gpu.device.create_image(&create, Some(callbacks())) }.map_err(|error| self.command_error(opcode, format!("vkCreateImage {format:?} {width}x{height}x{depth_or_layers} mips {mip_levels} usage {usage:?}: {error}")))?;
+        let raw = unsafe { self.gpu.device.create_image(&create, callbacks()) }.map_err(|error| self.command_error(opcode, format!("vkCreateImage {format:?} {width}x{height}x{depth_or_layers} mips {mip_levels} usage {usage:?}: {error}")))?;
         let memory = if self.lazy_targets && bind & (BIND_RENDER_TARGET | BIND_DEPTH_STENCIL) != 0 {
             None
         } else {
             match self.bind_texture_memory(raw) {
                 Ok(memory) => Some(memory),
-                Err(error) => { unsafe { self.gpu.device.destroy_image(raw, Some(callbacks())) }; return Err(error); }
+                Err(error) => { unsafe { self.gpu.device.destroy_image(raw, callbacks()) }; return Err(error); }
             }
         };
         let layouts = vec![vk::ImageLayout::UNDEFINED; (mip_levels * layers) as usize];
@@ -1934,7 +1974,7 @@ impl NativeRenderer {
     }
 
     fn module(&self, spirv: &[u32]) -> Result<vk::ShaderModule, RendererError> {
-        unsafe { self.gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), Some(callbacks())) }.map_err(vk_error("vkCreateShaderModule"))
+        unsafe { self.gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), callbacks()) }.map_err(vk_error("vkCreateShaderModule"))
     }
 
     fn ensure_shader(&mut self, id: u32, opcode: Opcode) -> Result<(), RendererError> {
@@ -1951,6 +1991,12 @@ impl NativeRenderer {
         let crate::shader_cache::PreparedShader { source, reflection, pack, spirv } = self.shader_cache.prepare(&asset.source, stage)
             .map_err(|error| self.command_error(opcode, format!("{}: {error}", asset.label)))?;
         let module = self.module(&spirv)?;
+        let dxvk_code = if self.dxvk_shaders && stage < 2 { self.shader_store.as_ref().and_then(|store| store.dxvk(&hash)) } else { None };
+        let dxvk = match dxvk_code.map(|code| crate::dxvk_spirv::remap(&code, stage, pack.as_deref(), &reflection)) {
+            Some(Ok(words)) => { log_line(&format!("dxvk shader {}", asset.label)); Some(self.module(&words)?) }
+            Some(Err(error)) => { log_line(&format!("dxvk shader {} stays on WGSL: {error}", asset.label)); None }
+            None => None,
+        };
         let constants = match asset.constants {
             Some(words) => {
                 let bytes = crate::shader_constants::pack(&words).map_err(|error| self.command_error(opcode, error))?;
@@ -1967,7 +2013,7 @@ impl NativeRenderer {
             return Err(self.command_error(opcode, format!("shader {hash} packs {pack_size} bytes of constants, above the device limit")));
         }
         if let Some(Resource::Shader(shader)) = self.resources.get_mut(&id) {
-            shader.compiled = Some(Box::new(Compiled { label: asset.label.clone(), source: (stage != 1).then_some(source), reflection: Rc::new(reflection), module, constants, pack: pack.map(Rc::from), pack_size, variants: HashMap::new() }));
+            shader.compiled = Some(Box::new(Compiled { label: asset.label.clone(), source: (stage != 1).then_some(source), reflection: Rc::new(reflection), module, dxvk, constants, pack: pack.map(Rc::from), pack_size, variants: HashMap::new() }));
         }
         Ok(())
     }
@@ -2005,7 +2051,7 @@ impl NativeRenderer {
                     self.garbage.buffer(value, buffer.raw, buffer.memory);
                     self.garbage.buffer(value, counter, memory);
                 } else if buffer.raw != vk::Buffer::null() {
-                    self.garbage.reusable(value, buffer.usage, buffer.size.next_multiple_of(4), buffer.raw, buffer.memory);
+                    self.garbage.buffer(value, buffer.raw, buffer.memory);
                 }
             }
             Resource::Texture(texture) => {
@@ -2014,7 +2060,7 @@ impl NativeRenderer {
                 if let Some(memory) = texture.memory {
                     self.garbage.push(value, Trash::Image(texture.raw, memory));
                 } else {
-                    unsafe { self.gpu.device.destroy_image(texture.raw, Some(callbacks())) };
+                    unsafe { self.gpu.device.destroy_image(texture.raw, callbacks()) };
                 }
                 if let Some((proxy, _)) = self.depth_proxies.remove(&id) { let _ = self.destroy(proxy); }
                 if let Some((proxy, _)) = self.float_proxies.remove(&id) { let _ = self.destroy(proxy); }
@@ -2023,6 +2069,7 @@ impl NativeRenderer {
                 self.drop_pipelines_using(id, value);
                 if let Some(compiled) = shader.compiled {
                     self.garbage.push(value, Trash::Module(compiled.module));
+                    if let Some(module) = compiled.dxvk { self.garbage.push(value, Trash::Module(module)); }
                     for module in compiled.variants.into_values() { self.garbage.push(value, Trash::Module(module)); }
                     if let Some((buffer, memory)) = compiled.constants { self.garbage.buffer(value, buffer, memory); }
                 }
@@ -2040,7 +2087,12 @@ impl NativeRenderer {
 
     fn drop_texture_views(&mut self, id: u32, value: u64) {
         let garbage = &mut self.garbage;
-        self.views.retain(|(texture, _), view| { if *texture == id { garbage.push(value, Trash::View(*view)); false } else { true } });
+        let mut dropped = Vec::new();
+        self.views.retain(|(texture, _), view| { if *texture == id { garbage.push(value, Trash::View(*view)); dropped.push(*view); false } else { true } });
+        if dropped.is_empty() { return; }
+        self.framebuffers.retain(|(_, views, _), framebuffer| {
+            if views.iter().any(|view| dropped.contains(view)) { garbage.push(value, Trash::Framebuffer(*framebuffer)); false } else { true }
+        });
     }
 
     fn drop_pipelines_using(&mut self, id: u32, value: u64) {
@@ -2061,6 +2113,8 @@ impl NativeRenderer {
 
     fn command_buffer(&mut self) -> Result<vk::CommandBuffer, RendererError> {
         let device = self.gpu.device.clone();
+        // Allocating uses the slot's command pool, which the recorder thread uses while it has work.
+        if self.slot_mut().used == self.slot_mut().buffers.len() { self.rec.wait_idle(); }
         let slot = self.slot_mut();
         if slot.used == slot.buffers.len() {
             let info = vk::CommandBufferAllocateInfo::default().command_pool(slot.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
@@ -2069,7 +2123,7 @@ impl NativeRenderer {
         }
         let buffer = slot.buffers[slot.used];
         slot.used += 1;
-        unsafe { device.begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(vk_error("vkBeginCommandBuffer"))?;
+        self.rec.begin(buffer).map_err(vk_error("vkBeginCommandBuffer"))?;
         Ok(buffer)
     }
 
@@ -2094,7 +2148,7 @@ impl NativeRenderer {
         let pre = self.command_buffer()?;
         // Writes here must wait for earlier submissions still reading the same resources.
         let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier2(pre, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+        self.rec.call(pre, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) });
         self.recording.as_mut().expect("recording").pre = Some(pre);
         Ok(pre)
     }
@@ -2104,12 +2158,13 @@ impl NativeRenderer {
         if recording.pass.take().is_some() {
             if let Some(slot) = recording.open_query.take() {
                 let (pool, index) = self.occlusion.location(slot);
-                unsafe { self.gpu.device.cmd_end_query(recording.cb, pool, index) };
+                self.rec.end_query(recording.cb, pool, index);
             }
-            unsafe { self.gpu.device.cmd_end_rendering(recording.cb) };
+            self.rec.end_render_pass(recording.cb);
             recording.bound = Bound::default();
             if let (Some(index), Some(profile)) = (recording.profiled.take(), self.slots[self.slot].profile.as_ref()) {
-                unsafe { self.gpu.device.cmd_write_timestamp2(recording.cb, vk::PipelineStageFlags2::ALL_COMMANDS, profile.pool, index * 2 + 1) };
+                let pool = profile.pool;
+                self.rec.call(recording.cb, move |device, cb| unsafe { device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, index * 2 + 1) });
             }
         }
     }
@@ -2120,7 +2175,7 @@ impl NativeRenderer {
         if recording.pending.0 == vk::PipelineStageFlags2::NONE { return; }
         let barrier = [vk::MemoryBarrier2::default().src_stage_mask(recording.pending.0).src_access_mask(recording.pending.1)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) });
         recording.pending = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
         self.stats.barriers += 1;
     }
@@ -2179,7 +2234,7 @@ impl NativeRenderer {
             }
         }
         if barriers.is_empty() { return Ok(()); }
-        unsafe { self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) });
         self.stats.barriers += 1;
         Ok(())
     }
@@ -2215,15 +2270,15 @@ impl NativeRenderer {
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 };
         let barrier = [vk::ImageMemoryBarrier2::default().dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).image(texture.raw).subresource_range(range)];
-        let device = &self.gpu.device;
-        unsafe {
+        let (raw, depth, bc) = (texture.raw, texture.info.depth, texture.info.bc);
+        self.rec.call(cb, move |device, cb| unsafe {
             device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
-            if texture.info.depth {
-                device.cmd_clear_depth_stencil_image(cb, texture.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
-            } else if !texture.info.bc {
-                device.cmd_clear_color_image(cb, texture.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range]);
+            if depth {
+                device.cmd_clear_depth_stencil_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+            } else if !bc {
+                device.cmd_clear_color_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range]);
             }
-        }
+        });
         texture.layouts[index] = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.stats.zero_fills += 1;
         if texture.info.bc { self.zero_fill_compressed(cb, id, mip, layer); }
@@ -2243,7 +2298,7 @@ impl NativeRenderer {
         let region = vk::BufferImageCopy { buffer_offset: at, buffer_row_length: 0, buffer_image_height: 0,
             image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: layer, layer_count: 1 },
             image_offset: vk::Offset3D::default(), image_extent: vk::Extent3D { width, height, depth } };
-        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, staging, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer_to_image(cb, staging, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) });
     }
 
     /// Whether any subresource of `uses` is not yet in its layout.
@@ -2270,18 +2325,19 @@ impl NativeRenderer {
         if !copies.is_empty() {
             let pre = self.pre_cb()?;
             for group in copies.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-                let regions: Vec<vk::BufferCopy> = group.iter().map(|copy| copy.2).collect();
-                unsafe { self.gpu.device.cmd_copy_buffer(pre, group[0].0, group[0].1, &regions) };
+                let (regions, from, to): (Vec<vk::BufferCopy>, _, _) = (group.iter().map(|copy| copy.2).collect(), group[0].0, group[0].1);
+                self.rec.call(pre, move |device, cb| unsafe { device.cmd_copy_buffer(cb, from, to, &regions) });
             }
         }
         let recording = self.recording.take().expect("recording");
-        let device = &self.gpu.device;
         if let Some(pre) = recording.pre {
             let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-            unsafe { device.cmd_pipeline_barrier2(pre, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
-            unsafe { device.end_command_buffer(pre) }.map_err(vk_error("vkEndCommandBuffer"))?;
+            self.rec.call(pre, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) });
         }
+        self.rec.sync().map_err(RendererError::Vulkan)?;
+        let device = &self.gpu.device;
+        if let Some(pre) = recording.pre { unsafe { device.end_command_buffer(pre) }.map_err(vk_error("vkEndCommandBuffer"))?; }
         unsafe { device.end_command_buffer(recording.cb) }.map_err(vk_error("vkEndCommandBuffer"))?;
         let value = self.gpu.submitted + 1;
         let buffers: Vec<vk::CommandBufferSubmitInfo> = recording.pre.into_iter().chain([recording.cb]).map(|cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
@@ -2332,18 +2388,20 @@ impl NativeRenderer {
                 unsafe { device.reset_query_pool(profile.pool, 0, count) };
             }
         }
+        self.gpu.refresh_completed();
+        self.collect_garbage(false);
+        self.rec.sync().map_err(RendererError::Vulkan)?;
         let slot = &mut self.slots[self.slot];
         unsafe { device.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty()) }.map_err(vk_error("vkResetCommandPool"))?;
         slot.used = 0;
         for pool in &slot.descriptor_pools { unsafe { device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()) }.map_err(vk_error("vkResetDescriptorPool"))?; }
         slot.descriptor_pool = 0;
         slot.sets.clear();
+        slot.set_contents.clear();
         slot.pack_sets.clear();
         slot.submits = 0;
         self.global_epoch += 1;
         self.last_pack = [None, None, None];
-        self.gpu.refresh_completed();
-        self.garbage.collect(&mut self.gpu, false);
         self.uniforms.trim(&mut self.gpu, &mut self.garbage);
         self.staging.trim(&mut self.gpu, &mut self.garbage);
         self.texture_eviction.rotations += 1;
@@ -2361,7 +2419,7 @@ impl NativeRenderer {
     /// Publishes GPU results whose submission finished, in order.
     pub fn complete<M: SharedMemory + ?Sized>(&mut self, memory: &M) -> Result<(), RendererError> {
         if self.completions.is_empty() { return Ok(()); }
-        let completed = self.gpu.refresh_completed();
+        let completed = self.gpu.poll_completed();
         while self.completions.front().is_some_and(|pending| pending.value <= completed) {
             let pending = self.completions.pop_front().expect("front");
             self.publish(pending.completion, memory)?;
@@ -2412,10 +2470,7 @@ impl NativeRenderer {
         let Some(Resource::Buffer(buffer)) = self.resources.get(&id) else { return Ok(()) };
         if buffer.raw == vk::Buffer::null() {
             let (usage, aligned) = (buffer.usage, buffer.size.next_multiple_of(4));
-            let (raw, memory) = match self.garbage.take(usage, aligned) {
-                Some(reused) => reused,
-                None => self.gpu.create_buffer("gta5 buffer", aligned, usage, MemoryLocation::CpuToGpu).map_err(RendererError::Vulkan)?,
-            };
+            let (raw, memory) = self.gpu.create_buffer("gta5 buffer", aligned, usage, MemoryLocation::CpuToGpu).map_err(RendererError::Vulkan)?;
             if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&id) { buffer.raw = raw; buffer.memory = memory; buffer.stale = true; }
         }
         let Some(Resource::Buffer(buffer)) = self.resources.get(&id) else { return Ok(()) };
@@ -2452,20 +2507,25 @@ impl NativeRenderer {
         let (buffer, offset, pointer) = self.uniforms.alloc(&mut self.gpu, size, align, value)?;
         // SAFETY: the ring handed out `size` mapped bytes at `pointer` for this submission only.
         let block = unsafe { std::slice::from_raw_parts_mut(pointer, size as usize) };
-        block.fill(0);
+        // Each byte of the mapped ring is written once: data, or zero where no bound data reaches. Members are back to
+        // back in offset order (pack_uniforms), so `written` is the end of the last one.
+        let mut written = 0;
         for member in members {
+            let at = member.offset as usize;
             let Some(state) = bindings.get(member.binding as usize) else { continue };
             match self.resources.get(&state.buffer) {
                 Some(Resource::Buffer(buffer)) if buffer.shadow.is_some() => {
                     let shadow = buffer.shadow.as_deref().unwrap_or_default();
                     let range = constant_range(shadow.len(), state.first, state.num, member.size as usize);
-                    let at = member.offset as usize;
-                    block[at..at + range.len()].copy_from_slice(&shadow[range]);
+                    block[written..at].fill(0);
+                    written = at + range.len();
+                    block[at..written].copy_from_slice(&shadow[range]);
                 }
                 Some(Resource::Buffer(_)) => return Err(self.command_error(Opcode::Draw, format!("buffer {} is bound as constants but was not created as a constant buffer", state.buffer))),
                 _ => {}
             }
         }
+        block[written..].fill(0);
         if self.dumping {
             let floats: Vec<String> = block.chunks_exact(4).take(48).map(|c| format!("{:.3}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
             self.dump_line(&format!("dump pack {} stage {stage}: members {:?} [{}]", self.stats.draws, members.iter().map(|m| (m.binding, m.offset, m.size)).collect::<Vec<_>>(), floats.join(",")));
@@ -2485,7 +2545,7 @@ impl NativeRenderer {
         // May submit: the recording value below must be read after it.
         self.limit_staging()?;
         let recording = self.recording_value();
-        if self.buffer(Opcode::UploadBuffer, id)?.submitted_before(recording) > self.gpu.completed { self.gpu.refresh_completed(); }
+        if self.buffer(Opcode::UploadBuffer, id)?.submitted_before(recording) > self.gpu.completed { self.gpu.poll_completed(); }
         let buffer = self.buffer(Opcode::UploadBuffer, id)?;
         let (raw, mapped) = (buffer.raw, buffer.memory.mapped_ptr());
         let placement = WritePlacement::of(buffer, no_overwrite, recording, self.gpu.completed);
@@ -2502,7 +2562,7 @@ impl NativeRenderer {
         if in_order {
             let cb = self.cb()?;
             self.flush_pending_writes(cb);
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, staging, raw, &[copy]) };
+            self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer(cb, staging, raw, &[copy]) });
             self.note_pending_write(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
         } else {
             self.recording_cb()?;
@@ -2602,7 +2662,7 @@ impl NativeRenderer {
         let target = [ImageUse { texture: id, mips: (mip, 1), layers, layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL, stages: vk::PipelineStageFlags2::NONE }];
         // Restoration or a pending clear may have written this destination in the same layout.
         self.transition(cb, &target, true)?;
-        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, staging, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer_to_image(cb, staging, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) });
         let ready = [ImageUse { layout: if info.depth { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }, ..target[0] }];
         self.transition(cb, &ready, false)?;
         self.mark_written(id);
@@ -2653,17 +2713,16 @@ impl NativeRenderer {
             self.transition(cb, &usage, false)?;
             let Some(Resource::Texture(resource)) = self.resources.get(&texture) else { continue };
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: mip, level_count: 1, base_array_layer: slice, layer_count: 1 };
-            unsafe {
-                if let Some(color) = clear.color {
-                    self.gpu.device.cmd_clear_color_image(cb, resource.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: color }, &[range]);
-                } else {
-                    let mut aspect = vk::ImageAspectFlags::empty();
-                    if clear.depth.is_some() { aspect |= vk::ImageAspectFlags::DEPTH; }
-                    if clear.stencil.is_some() { aspect |= vk::ImageAspectFlags::STENCIL; }
-                    if aspect.is_empty() { continue; }
-                    let value = vk::ClearDepthStencilValue { depth: clear.depth.unwrap_or(0.0), stencil: clear.stencil.unwrap_or(0) };
-                    self.gpu.device.cmd_clear_depth_stencil_image(cb, resource.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[vk::ImageSubresourceRange { aspect_mask: aspect, ..range }]);
-                }
+            let raw = resource.raw;
+            if let Some(color) = clear.color {
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_clear_color_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: color }, &[range]) });
+            } else {
+                let mut aspect = vk::ImageAspectFlags::empty();
+                if clear.depth.is_some() { aspect |= vk::ImageAspectFlags::DEPTH; }
+                if clear.stencil.is_some() { aspect |= vk::ImageAspectFlags::STENCIL; }
+                if aspect.is_empty() { continue; }
+                let value = vk::ClearDepthStencilValue { depth: clear.depth.unwrap_or(0.0), stencil: clear.stencil.unwrap_or(0) };
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_clear_depth_stencil_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[vk::ImageSubresourceRange { aspect_mask: aspect, ..range }]) });
             }
             self.mark_written(texture);
         }
@@ -2678,7 +2737,7 @@ impl NativeRenderer {
         let texture = self.texture(Opcode::Draw, id)?;
         let info = vk::ImageViewCreateInfo::default().image(texture.raw).view_type(key.kind).format(key.format).components(format_swizzle(key.swizzle))
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: key.aspect, base_mip_level: key.base_mip, level_count: key.mips, base_array_layer: key.base_layer, layer_count: key.layers });
-        let view = unsafe { self.gpu.device.create_image_view(&info, Some(callbacks())) }
+        let view = unsafe { self.gpu.device.create_image_view(&info, callbacks()) }
             .map_err(|error| self.command_error(Opcode::Draw, format!("vkCreateImageView {key:?} on {:?}: {error}", texture.format)))?;
         self.views.insert((id, key), view);
         Ok(view)
@@ -2865,7 +2924,8 @@ impl NativeRenderer {
             Some(Resource::Shader(ShaderResource { compiled: Some(compiled), .. })) => (compiled.pack.is_some(), compiled.constants.as_ref().map(|(buffer, _)| *buffer)),
             _ => return Err(self.command_error(opcode, "shader is not compiled")),
         };
-        let mut out = Vec::with_capacity(reflection.bindings.len());
+        let mut out = std::mem::take(&mut self.descriptor_contents);
+        out.clear();
         for binding in &reflection.bindings {
             if packed && binding.kind == BindingKind::Uniform && binding.binding == crate::shader::PACK_BINDING { continue; }
             let descriptor = match binding.kind {
@@ -2939,8 +2999,16 @@ impl NativeRenderer {
 
     /// A descriptor set with `contents`, written once per command slot and reused for equal contents.
     fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout, contents: Vec<(u32, vk::DescriptorType, Descriptor)>) -> Result<vk::DescriptorSet, RendererError> {
-        let key = (layout, contents);
-        if let Some(set) = self.slots[self.slot].sets.get(&key) { return Ok(*set); }
+        let hash = { let mut hasher = IdHasher::default(); contents.hash(&mut hasher); hasher.finish() };
+        let slot = &self.slots[self.slot];
+        let cached = slot.sets.get(&(layout, hash)).copied();
+        if let Some((set, start, len)) = cached {
+            // A different set behind the same hash is not reused (and the new one is not cached).
+            if slot.set_contents[start as usize..(start + len) as usize] == contents[..] {
+                self.descriptor_contents = contents;
+                return Ok(set);
+            }
+        }
         let device = self.gpu.device.clone();
         let set = loop {
             let slot = &mut self.slots[self.slot];
@@ -2964,23 +3032,56 @@ impl NativeRenderer {
                 Err(error) => return Err(RendererError::Vulkan(format!("vkAllocateDescriptorSets: {error}"))),
             }
         };
-        let images: Vec<[vk::DescriptorImageInfo; 1]> = key.1.iter().map(|(_, _, descriptor)| match descriptor {
-            Descriptor::Image { view, layout } => [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: *view, image_layout: *layout }],
-            Descriptor::Sampler(sampler) => [vk::DescriptorImageInfo { sampler: *sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
-            Descriptor::Buffer { .. } => [vk::DescriptorImageInfo::default()],
-        }).collect();
-        let buffers: Vec<[vk::DescriptorBufferInfo; 1]> = key.1.iter().map(|(_, _, descriptor)| match descriptor {
-            Descriptor::Buffer { buffer, offset, range } => [vk::DescriptorBufferInfo { buffer: *buffer, offset: *offset, range: *range }],
-            _ => [vk::DescriptorBufferInfo::default()],
-        }).collect();
-        let writes: Vec<vk::WriteDescriptorSet> = key.1.iter().enumerate().map(|(index, (binding, kind, descriptor))| {
+        self.write_set(set, &contents);
+        let slot = &mut self.slots[self.slot];
+        if cached.is_none() {
+            let start = slot.set_contents.len() as u32;
+            slot.set_contents.extend_from_slice(&contents);
+            slot.sets.insert((layout, hash), (set, start, contents.len() as u32));
+        }
+        self.descriptor_contents = contents;
+        Ok(set)
+    }
+
+    /// Releases garbage the GPU finished with.
+    fn collect_garbage(&mut self, all: bool) {
+        // A queued command may still name an object released with value 0.
+        self.rec.wait_idle();
+        self.garbage.collect(&mut self.gpu, all);
+    }
+
+    fn write_set(&mut self, set: vk::DescriptorSet, contents: &[(u32, vk::DescriptorType, Descriptor)]) {
+        // Stack arrays for the usual sizes: three heap vectors per set cost more than the update itself.
+        const STACK: usize = 48;
+        let mut images = [[vk::DescriptorImageInfo::default()]; STACK];
+        let mut buffers = [[vk::DescriptorBufferInfo::default()]; STACK];
+        let (mut heap_images, mut heap_buffers) = (Vec::new(), Vec::new());
+        let (images, buffers) = if contents.len() <= STACK { (&mut images[..contents.len()], &mut buffers[..contents.len()]) } else {
+            heap_images.resize(contents.len(), [vk::DescriptorImageInfo::default()]);
+            heap_buffers.resize(contents.len(), [vk::DescriptorBufferInfo::default()]);
+            (&mut heap_images[..], &mut heap_buffers[..])
+        };
+        for (index, (_, _, descriptor)) in contents.iter().enumerate() {
+            match descriptor {
+                Descriptor::Image { view, layout } => images[index] = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: *view, image_layout: *layout }],
+                Descriptor::Sampler(sampler) => images[index] = [vk::DescriptorImageInfo { sampler: *sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }],
+                Descriptor::Buffer { buffer, offset, range } => buffers[index] = [vk::DescriptorBufferInfo { buffer: *buffer, offset: *offset, range: *range }],
+            }
+        }
+        let write = |index: usize| {
+            let (binding, kind, descriptor) = &contents[index];
             let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(*kind);
             match descriptor { Descriptor::Buffer { .. } => write.buffer_info(&buffers[index]), _ => write.image_info(&images[index]) }
-        }).collect();
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        };
+        if contents.len() <= STACK {
+            let mut writes = [vk::WriteDescriptorSet::default(); STACK];
+            for (index, slot) in writes[..contents.len()].iter_mut().enumerate() { *slot = write(index); }
+            unsafe { self.gpu.device.update_descriptor_sets(&writes[..contents.len()], &[]) };
+        } else {
+            let writes: Vec<vk::WriteDescriptorSet> = (0..contents.len()).map(write).collect();
+            unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        }
         self.stats.sets_written += 1;
-        self.slots[self.slot].sets.insert(key, set);
-        Ok(set)
     }
 
     fn stage_set_layout(&mut self, shader_id: u32, stage: usize) -> Result<vk::DescriptorSetLayout, RendererError> {
@@ -3000,7 +3101,7 @@ impl NativeRenderer {
             let cb = self.cb()?;
             let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-            unsafe { self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+            self.rec.call(cb, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) });
         }
         let kind = p[0];
         let indexed = matches!(kind, 1 | 3 | 4);
@@ -3023,8 +3124,6 @@ impl NativeRenderer {
         };
         let (vs_reflection, vs_module, vs_pack, vs_pack_size) = shader_info(&self.resources, vs_id).ok_or_else(|| self.command_error(opcode, "vertex shader is not compiled"))?;
         let ps_info = if ps_id == 0 { None } else { Some(shader_info(&self.resources, ps_id).ok_or_else(|| self.command_error(opcode, "pixel shader is not compiled"))?) };
-        let fragment_inputs = ps_info.as_ref().map(|info| info.0.fragment_inputs.clone()).unwrap_or_default();
-        let vs_module = if fragment_inputs.is_empty() { vs_module } else { self.ensure_vertex_variant(vs_id, &fragment_inputs)? };
 
         // Attachments.
         let depth_target = self.state.depth_stencil;
@@ -3079,6 +3178,11 @@ impl NativeRenderer {
             Some(pipeline) => Rc::clone(pipeline),
             None => {
                 let started = Instant::now();
+                // The pipeline key holds both shader ids, so the vertex variant matching the pixel shader's inputs is
+                // needed only when the pipeline is created.
+                let fragment_inputs = ps_info.as_ref().map(|info| info.0.fragment_inputs.clone()).unwrap_or_default();
+                let dxvk = |id: u32| match self.resources.get(&id) { Some(Resource::Shader(ShaderResource { compiled: Some(compiled), .. })) => compiled.dxvk, _ => None };
+                let dxvk_pair = dxvk(vs_id).zip(dxvk(ps_id));
                 let vs_set = self.stage_set_layout(vs_id, 0)?;
                 let ps_set = if ps_id == 0 { self.empty_set } else { self.stage_set_layout(ps_id, 1)? };
                 let [vs_binding, ps_binding] = crate::gpu::pack_bindings(vs_pack.is_some(), ps_info.as_ref().is_some_and(|info| info.2.is_some()));
@@ -3086,7 +3190,21 @@ impl NativeRenderer {
                     .filter_map(|(binding, stage)| binding.map(|binding| (binding, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, stage))).collect();
                 let pack_set = if packs.is_empty() { self.empty_set } else { self.layouts.set_layout(&self.gpu.device, packs).map_err(RendererError::Vulkan)? };
                 let layout = self.layouts.pipeline_layout(&self.gpu.device, [vs_set, ps_set, pack_set]).map_err(RendererError::Vulkan)?;
-                let raw = self.create_draw_pipeline(&key, layout, vs_module, ps_info.as_ref().map(|info| info.1), &input.attributes, &steps)?;
+                // Qualcomm's compiler rejects a few DXVK pairs (VK_ERROR_UNKNOWN); those pipelines stay on WGSL.
+                let dxvk_raw = match dxvk_pair {
+                    Some((vs, ps)) => match self.create_draw_pipeline(&key, layout, vs, Some(ps), &input.attributes, &steps) {
+                        Ok(raw) => Some(raw),
+                        Err(error) => { log_line(&format!("dxvk pipeline VS={vs_id} PS={ps_id} stays on WGSL: {error}")); None }
+                    },
+                    None => None,
+                };
+                let raw = match dxvk_raw {
+                    Some(raw) => raw,
+                    None => {
+                        let vs = if fragment_inputs.is_empty() { vs_module } else { self.ensure_vertex_variant(vs_id, &fragment_inputs)? };
+                        self.create_draw_pipeline(&key, layout, vs, ps_info.as_ref().map(|info| info.1), &input.attributes, &steps)?
+                    }
+                };
                 self.stats.pipeline_time += started.elapsed();
                 self.stats.pipelines_created += 1;
                 self.next_pipeline_id += 1;
@@ -3168,13 +3286,13 @@ impl NativeRenderer {
             if recording.open_query.is_none() {
                 let slot = self.occlusion.reserve(&device)?;
                 let (pool, index) = self.occlusion.location(slot);
-                unsafe { device.cmd_begin_query(cb, pool, index, vk::QueryControlFlags::empty()) };
+                self.rec.begin_query(cb, pool, index);
                 recording.open_query = Some(slot);
                 slots.push(slot);
             }
         }
         if recording.bound.pipeline != Some(pipeline.id) {
-            unsafe { device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.raw) };
+            self.rec.bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.raw);
             recording.bound.pipeline = Some(pipeline.id);
             recording.bound.sets = [None, None];
             recording.bound.packs = [None, None];
@@ -3183,7 +3301,7 @@ impl NativeRenderer {
             let Some(set) = set else { continue };
             let recording = self.recording.as_mut().expect("recording");
             if recording.bound.sets[index] != Some(set) {
-                unsafe { device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, index as u32, &[set], &[]) };
+                self.rec.bind_set(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, index as u32, set, &[]);
                 recording.bound.sets[index] = Some(set);
             }
         }
@@ -3205,7 +3323,7 @@ impl NativeRenderer {
             let mut offsets = [0u32; 2];
             let mut count = 0;
             for (_, offset, _) in packs.iter().flatten() { offsets[count] = *offset as u32; count += 1; }
-            unsafe { device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 2, &[set], &offsets[..count]) };
+            self.rec.bind_set(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 2, set, &offsets[..count]);
             self.recording.as_mut().expect("recording").bound.packs = packs;
         }
 
@@ -3239,7 +3357,7 @@ impl NativeRenderer {
                 (buffers[slot - first], offsets[slot - first]) = (buffer, offset);
                 slot += 1;
             }
-            unsafe { device.cmd_bind_vertex_buffers(cb, first as u32, &buffers[..slot - first], &offsets[..slot - first]) };
+            self.rec.bind_vertex_buffers(cb, first as u32, &buffers[..slot - first], &offsets[..slot - first]);
         }
         if indexed {
             let binding = self.state.index;
@@ -3250,7 +3368,7 @@ impl NativeRenderer {
             let entry = (buffer.raw, u64::from(binding.offset), index_type);
             let recording = self.recording.as_mut().expect("recording");
             if recording.bound.index != Some(entry) {
-                unsafe { device.cmd_bind_index_buffer(cb, entry.0, entry.1, entry.2) };
+                self.rec.bind_index_buffer(cb, entry.0, entry.1, entry.2);
                 recording.bound.index = Some(entry);
             }
         }
@@ -3260,44 +3378,52 @@ impl NativeRenderer {
         let recording = self.recording.as_mut().expect("recording");
         let viewport = self.state.viewports.first().copied().unwrap_or([0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0]);
         if recording.bound.viewport != Some(viewport) {
-            unsafe { device.cmd_set_viewport(cb, 0, &[vk::Viewport { x: viewport[0], y: viewport[1] + viewport[3], width: viewport[2], height: -viewport[3], min_depth: viewport[4], max_depth: viewport[5] }]) };
+            self.rec.set_viewport(cb, vk::Viewport { x: viewport[0], y: viewport[1] + viewport[3], width: viewport[2], height: -viewport[3], min_depth: viewport[4], max_depth: viewport[5] });
             recording.bound.viewport = Some(viewport);
         }
         let scissor_enabled = match self.resources.get(&self.state.raster_state) { Some(Resource::State(state)) => state.words.get(7).copied().unwrap_or(0) != 0, _ => false };
         let scissor = crate::scissor::native_rect(scissor_enabled, self.state.scissors.first().copied(), extent.width, extent.height)
             .map_err(|error| RendererError::Command { opcode, detail: error })?.unwrap_or([0, 0, extent.width, extent.height]);
         if recording.bound.scissor != Some(scissor) {
-            unsafe { device.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D { x: scissor[0] as i32, y: scissor[1] as i32 }, extent: vk::Extent2D { width: scissor[2], height: scissor[3] } }]) };
+            self.rec.set_scissor(cb, vk::Rect2D { offset: vk::Offset2D { x: scissor[0] as i32, y: scissor[1] as i32 }, extent: vk::Extent2D { width: scissor[2], height: scissor[3] } });
             recording.bound.scissor = Some(scissor);
         }
         if recording.bound.blend != Some(self.state.blend_factor) {
-            unsafe { device.cmd_set_blend_constants(cb, &self.state.blend_factor) };
+            self.rec.set_blend_constants(cb, self.state.blend_factor);
             recording.bound.blend = Some(self.state.blend_factor);
         }
         if recording.bound.stencil != Some(self.state.stencil_reference) {
-            unsafe { device.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, self.state.stencil_reference) };
+            self.rec.set_stencil_reference(cb, self.state.stencil_reference);
             recording.bound.stencil = Some(self.state.stencil_reference);
         }
 
         match indirect {
             Some((buffer, offset, id)) => {
                 if let Some(Resource::Buffer(resource)) = self.resources.get_mut(&id) { resource.touch(value); }
-                unsafe { if indexed { device.cmd_draw_indexed_indirect(cb, buffer, offset, 1, 20) } else { device.cmd_draw_indirect(cb, buffer, offset, 1, 16) } };
+                self.rec.draw_indirect(cb, buffer, offset, indexed);
             }
             None => {
                 let (count, instances) = (p[1], p[2]);
                 let first_instance = if vs_reflection.uses_instance_index { 0 } else { start_instance };
-                unsafe {
-                    if indexed {
-                        device.cmd_draw_indexed(cb, count, instances, start as u32, if vs_reflection.uses_vertex_index { 0 } else { base_vertex }, first_instance);
-                    } else {
-                        device.cmd_draw(cb, count, instances, if vs_reflection.uses_vertex_index { 0 } else { start as u32 }, first_instance);
-                    }
+                if indexed {
+                    self.rec.draw_indexed(cb, count, instances, start as u32, if vs_reflection.uses_vertex_index { 0 } else { base_vertex }, first_instance);
+                } else {
+                    self.rec.draw(cb, count, instances, if vs_reflection.uses_vertex_index { 0 } else { start as u32 }, first_instance);
                 }
             }
         }
         for (texture, _, _, layout) in attachments.iter() {
             if !matches!(*layout, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) { self.mark_written(*texture); }
+        }
+        if let Some(index) = self.recording.as_ref().and_then(|recording| recording.profiled) {
+            let pass = self.slots[self.slot].profile.as_ref().and_then(|profile| profile.keys.get(index as usize)).cloned();
+            let hash = |id: u32| match self.resources.get(&id) { Some(Resource::Shader(shader)) => shader.hash.clone(), _ => "-".into() };
+            if let Some(pass) = pass {
+                let vertices = if indirect.is_some() { 0 } else { u64::from(p[1]) * u64::from(p[2].max(1)) };
+                let entry = self.pass_pairs.entry((pass, hash(vs_id), hash(ps_id))).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += vertices;
+            }
         }
         self.draw_scratch = scratch;
         Ok(())
@@ -3431,55 +3557,91 @@ impl NativeRenderer {
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, pass: &PassKey, stencil: bool, depth_flags: u32) -> Result<(), RendererError> {
-        let mut colors = Vec::with_capacity(pass.color_count);
-        for color in &pass.colors[..pass.color_count] {
-            let Some((texture, mip, slice, format)) = *color else { colors.push(vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null())); continue };
-            let view = self.image_view(texture, ViewKey { format, kind: vk::ImageViewType::TYPE_2D, aspect: vk::ImageAspectFlags::COLOR, base_mip: mip, mips: 1, base_layer: slice, layers: 1, swizzle: 0 })?;
+        let mut key = RenderPassKey { colors: [None; 8], color_count: pass.color_count, depth: None };
+        let (mut views, mut clears, mut count) = ([vk::ImageView::null(); 9], [vk::ClearValue::default(); 9], 0);
+        for (slot, color) in pass.colors[..pass.color_count].iter().enumerate() {
+            let Some((texture, mip, slice, format)) = *color else { continue };
+            views[count] = self.image_view(texture, ViewKey { format, kind: vk::ImageViewType::TYPE_2D, aspect: vk::ImageAspectFlags::COLOR, base_mip: mip, mips: 1, base_layer: slice, layers: 1, swizzle: 0 })?;
+            let samples = self.texture(Opcode::Draw, texture)?.samples;
             let clear = self.pending_clears.remove(&(texture, mip, slice)).and_then(|clear| clear.color);
-            colors.push(vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(if clear.is_some() { vk::AttachmentLoadOp::CLEAR } else if self.attach_probe & 4 != 0 { vk::AttachmentLoadOp::DONT_CARE } else { vk::AttachmentLoadOp::LOAD }).store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: clear.unwrap_or_default() } }));
+            let load = if clear.is_some() { vk::AttachmentLoadOp::CLEAR } else if self.attach_probe & 4 != 0 { vk::AttachmentLoadOp::DONT_CARE } else { vk::AttachmentLoadOp::LOAD };
+            key.colors[slot] = Some(AttachmentOps { format, samples, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, load, store: vk::AttachmentStoreOp::STORE,
+                stencil_load: vk::AttachmentLoadOp::DONT_CARE, stencil_store: vk::AttachmentStoreOp::DONT_CARE });
+            clears[count] = vk::ClearValue { color: vk::ClearColorValue { float32: clear.unwrap_or_default() } };
+            count += 1;
         }
-        let mut depth_info = None;
         if let Some((texture, mip, slice, _)) = pass.depth {
-            let format = self.texture(Opcode::Draw, texture)?.format;
+            let (format, samples) = { let texture = self.texture(Opcode::Draw, texture)?; (texture.format, texture.samples) };
             let aspect = if stencil { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
-            let view = self.image_view(texture, ViewKey { format, kind: vk::ImageViewType::TYPE_2D, aspect, base_mip: mip, mips: 1, base_layer: slice, layers: 1, swizzle: 0 })?;
+            views[count] = self.image_view(texture, ViewKey { format, kind: vk::ImageViewType::TYPE_2D, aspect, base_mip: mip, mips: 1, base_layer: slice, layers: 1, swizzle: 0 })?;
             let clear = self.pending_clears.remove(&(texture, mip, slice)).unwrap_or_default();
-            let layout = depth_attachment_layout(depth_flags, stencil);
             let depth_load = if depth_flags & 1 == 0 && clear.depth.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD };
             let stencil_load = if depth_flags & 2 == 0 && clear.stencil.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD };
-            let value = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: clear.depth.unwrap_or(0.0), stencil: clear.stencil.unwrap_or(0) } };
             let probe_load = |load: vk::AttachmentLoadOp| if self.attach_probe & 2 != 0 && load == vk::AttachmentLoadOp::LOAD { vk::AttachmentLoadOp::DONT_CARE } else { load };
             let probe_store = if self.attach_probe & 1 != 0 { vk::AttachmentStoreOp::DONT_CARE } else { vk::AttachmentStoreOp::STORE };
-            let depth = vk::RenderingAttachmentInfo::default().image_view(view).image_layout(layout).load_op(probe_load(depth_load)).store_op(if depth_flags & 1 != 0 { vk::AttachmentStoreOp::NONE } else { probe_store }).clear_value(value);
-            let stencil_info = vk::RenderingAttachmentInfo::default().image_view(view).image_layout(layout).load_op(probe_load(stencil_load)).store_op(if depth_flags & 2 != 0 { vk::AttachmentStoreOp::NONE } else { probe_store }).clear_value(value);
-            depth_info = Some((depth, stencil.then_some(stencil_info)));
+            let (stencil_load, stencil_store) = if stencil {
+                (probe_load(stencil_load), if depth_flags & 2 != 0 { vk::AttachmentStoreOp::NONE } else { probe_store })
+            } else { (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE) };
+            key.depth = Some(AttachmentOps { format, samples, layout: depth_attachment_layout(depth_flags, stencil), load: probe_load(depth_load),
+                store: if depth_flags & 1 != 0 { vk::AttachmentStoreOp::NONE } else { probe_store }, stencil_load, stencil_store });
+            clears[count] = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: clear.depth.unwrap_or(0.0), stencil: clear.stencil.unwrap_or(0) } };
+            count += 1;
         }
+        let render_pass = self.render_pass(&key)?;
+        let compatible = self.render_pass(&key.compatible())?;
+        let framebuffer = self.framebuffer(compatible, views, count, pass.extent)?;
         let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: pass.extent.0, height: pass.extent.1 } };
-        let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
-        if let Some((depth, stencil)) = depth_info.as_ref() {
-            info = info.depth_attachment(depth);
-            if let Some(stencil) = stencil { info = info.stencil_attachment(stencil); }
-        }
         let profiled = match self.slots[self.slot].profile.as_mut() {
             Some(profile) if (profile.keys.len() as u32 + 1) * 2 <= PROFILE_QUERIES => {
                 let index = profile.keys.len() as u32;
                 let colors: Vec<String> = pass.colors[..pass.color_count].iter().map(|c| c.map_or_else(|| "-".to_string(), |(_, _, _, f)| format!("{f:?}"))).collect();
                 let depth = pass.depth.and_then(|(texture, ..)| self.resources.get(&texture)).and_then(|r| match r { Resource::Texture(t) => Some(format!("{:?}", t.format)), _ => None });
                 profile.keys.push(format!("{}x{} [{}] {}", pass.extent.0, pass.extent.1, colors.join("+"), depth.unwrap_or_else(|| "no-depth".into())));
-                unsafe { self.gpu.device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, profile.pool, index * 2) };
+                let pool = profile.pool;
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, index * 2) });
                 Some(index)
             }
             _ => None,
         };
-        unsafe { self.gpu.device.cmd_begin_rendering(cb, &info) };
+        self.rec.call(cb, move |device, cb| unsafe {
+            let info = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(area).clear_values(&clears[..count]);
+            device.cmd_begin_render_pass(cb, &info, vk::SubpassContents::INLINE);
+        });
         let recording = self.recording.as_mut().expect("recording");
         recording.profiled = profiled;
         recording.pass = Some(pass.clone());
         recording.bound = Bound::default();
         self.stats.passes += 1;
         Ok(())
+    }
+
+    fn render_pass(&mut self, key: &RenderPassKey) -> Result<vk::RenderPass, RendererError> {
+        if let Some(render_pass) = self.render_passes.get(key) { return Ok(*render_pass); }
+        let attachments: Vec<vk::AttachmentDescription> = key.attachments().map(|ops| vk::AttachmentDescription::default().format(ops.format)
+            .samples(vk::SampleCountFlags::from_raw(ops.samples)).load_op(ops.load).store_op(ops.store).stencil_load_op(ops.stencil_load).stencil_store_op(ops.stencil_store)
+            .initial_layout(ops.layout).final_layout(ops.layout)).collect();
+        let mut index = 0;
+        let colors: Vec<vk::AttachmentReference> = key.colors[..key.color_count].iter().map(|ops| match ops {
+            Some(ops) => { index += 1; vk::AttachmentReference { attachment: index - 1, layout: ops.layout } }
+            None => vk::AttachmentReference { attachment: vk::ATTACHMENT_UNUSED, layout: vk::ImageLayout::UNDEFINED },
+        }).collect();
+        let depth = key.depth.map(|ops| vk::AttachmentReference { attachment: index, layout: ops.layout });
+        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
+        if let Some(depth) = depth.as_ref() { subpass = subpass.depth_stencil_attachment(depth); }
+        let subpasses = [subpass];
+        let render_pass = unsafe { self.gpu.device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses), callbacks()) }
+            .map_err(vk_error("vkCreateRenderPass"))?;
+        self.render_passes.insert(*key, render_pass);
+        Ok(render_pass)
+    }
+
+    fn framebuffer(&mut self, render_pass: vk::RenderPass, views: [vk::ImageView; 9], count: usize, extent: (u32, u32)) -> Result<vk::Framebuffer, RendererError> {
+        let key = (render_pass, views, extent);
+        if let Some(framebuffer) = self.framebuffers.get(&key) { return Ok(*framebuffer); }
+        let info = vk::FramebufferCreateInfo::default().render_pass(render_pass).attachments(&views[..count]).width(extent.0).height(extent.1).layers(1);
+        let framebuffer = unsafe { self.gpu.device.create_framebuffer(&info, callbacks()) }.map_err(vk_error("vkCreateFramebuffer"))?;
+        self.framebuffers.insert(key, framebuffer);
+        Ok(framebuffer)
     }
 
     fn create_draw_pipeline(&mut self, key: &PipelineKey, layout: vk::PipelineLayout, vs: vk::ShaderModule, ps: Option<vk::ShaderModule>, attributes: &[vk::VertexInputAttributeDescription], steps: &[Option<crate::vertex_step::InputStep>; 16]) -> Result<vk::Pipeline, RendererError> {
@@ -3557,16 +3719,15 @@ impl NativeRenderer {
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
         let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS, vk::DynamicState::STENCIL_REFERENCE];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        let depth_info = format_info(key.depth);
-        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(colors)
-            .depth_attachment_format(key.depth)
-            .stencil_attachment_format(if depth_info.is_some_and(|info| info.stencil) { key.depth } else { vk::Format::UNDEFINED });
+        let attachment = |format: vk::Format, depth| (format != vk::Format::UNDEFINED).then(|| AttachmentOps::compatible(format, key.samples, depth));
+        let render_pass = self.render_pass(&RenderPassKey { colors: std::array::from_fn(|slot| colors.get(slot).and_then(|format| attachment(*format, false))),
+            color_count: colors.len(), depth: attachment(key.depth, true) })?;
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
         if let Some(ps) = ps { stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")); }
         let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex_input).input_assembly_state(&assembly)
             .viewport_state(&viewport).rasterization_state(&rasterization).multisample_state(&multisample).depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
-        let pipelines = unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], Some(callbacks())) }
+            .color_blend_state(&color_blend).dynamic_state(&dynamic).layout(layout).render_pass(render_pass).subpass(0);
+        let pipelines = unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], callbacks()) }
             .map_err(|(_, error)| self.command_error(opcode, format!("vkCreateGraphicsPipelines VS={} PS={}: {error}", key.vs, key.ps)))?;
         Ok(pipelines[0])
     }
@@ -3619,7 +3780,7 @@ impl NativeRenderer {
                 let pack_set = if pack.is_some() { self.layouts.set_layout(&self.gpu.device, vec![(0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, vk::ShaderStageFlags::COMPUTE)]).map_err(RendererError::Vulkan)? } else { self.empty_set };
                 let layout = self.layouts.pipeline_layout(&self.gpu.device, [set, self.empty_set, pack_set]).map_err(RendererError::Vulkan)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module_used).name(c"main");
-                let raw = unsafe { self.gpu.device.create_compute_pipelines(self.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], Some(callbacks())) }
+                let raw = unsafe { self.gpu.device.create_compute_pipelines(self.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], callbacks()) }
                     .map_err(|(_, error)| self.command_error(opcode, format!("vkCreateComputePipelines: {error}")))?[0];
                 let pipeline = Rc::new(ComputePipeline { raw, layout, set, pack_set, specialized });
                 self.compute_pipelines.insert(key.clone(), Rc::clone(&pipeline));
@@ -3640,15 +3801,16 @@ impl NativeRenderer {
         let cb = self.cb()?;
         self.flush_pending_writes(cb);
         self.transition(cb, &uses, true)?;
-        let device = self.gpu.device.clone();
-        unsafe {
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline.raw);
-            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipeline.layout, 0, &[set], &[]);
-            if let Some((_, offset, _)) = packed {
-                device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipeline.layout, 2, &[pack_set.expect("pack set")], &[offset as u32]);
+        let (raw, layout, groups) = (pipeline.raw, pipeline.layout, [p[0], p[1], p[2]]);
+        let pack = packed.map(|(_, offset, _)| (pack_set.expect("pack set"), offset as u32));
+        self.rec.call(cb, move |device, cb| unsafe {
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, raw);
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            if let Some((pack_set, offset)) = pack {
+                device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 2, &[pack_set], &[offset]);
             }
-            device.cmd_dispatch(cb, p[0], p[1], p[2]);
-        }
+            device.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+        });
         let value = self.recording_value();
         for id in buffers { if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&id) { buffer.touch(value); } }
         // D3D serializes UAV access between dispatches.
@@ -3667,7 +3829,7 @@ impl NativeRenderer {
                     let counter = self.buffer(Opcode::SetUavs, view.resource)?.counter.as_ref().map(|(buffer, _)| *buffer).ok_or_else(|| self.command_error(Opcode::SetUavs, "UAV buffer has no counter"))?;
                     let cb = self.cb()?;
                     self.flush_pending_writes(cb);
-                    unsafe { self.gpu.device.cmd_fill_buffer(cb, counter, 0, 4, value) };
+                    self.rec.call(cb, move |device, cb| unsafe { device.cmd_fill_buffer(cb, counter, 0, 4, value) });
                     self.note_pending_write(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
                     let recording = self.recording_value();
                     if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&view.resource) { buffer.touch(recording); }
@@ -3688,7 +3850,8 @@ impl NativeRenderer {
         let counter = self.buffer(opcode, view.resource)?.counter.as_ref().map(|(buffer, _)| *buffer).ok_or_else(|| self.command_error(opcode, "counter source has no allocation"))?;
         let cb = self.cb()?;
         self.flush_pending_writes(cb);
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, counter, target, &[vk::BufferCopy { src_offset: 0, dst_offset: u64::from(p[1]), size: 4 }]) };
+        let dst_offset = u64::from(p[1]);
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer(cb, counter, target, &[vk::BufferCopy { src_offset: 0, dst_offset, size: 4 }]) });
         self.note_pending_write(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
         let value = self.recording_value();
         for id in [p[0], view.resource] { if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&id) { buffer.touch(value); } }
@@ -3704,13 +3867,14 @@ impl NativeRenderer {
         let cb = self.cb()?;
         self.flush_pending_writes(cb);
         if p[2..6].iter().all(|value| *value == p[2]) {
-            unsafe { self.gpu.device.cmd_fill_buffer(cb, raw, 0, size, p[2]) };
+            let value = p[2];
+            self.rec.call(cb, move |device, cb| unsafe { device.cmd_fill_buffer(cb, raw, 0, size, value) });
         } else {
             let pattern: Vec<u8> = (0..size as usize / 4).flat_map(|i| p[2 + i % 4].to_le_bytes()).collect();
             let value = self.recording_value();
             let (staging, at, pointer) = self.staging.alloc(&mut self.gpu, size, 16, value)?;
             unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), pointer, pattern.len()) };
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, staging, raw, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size }]) };
+            self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer(cb, staging, raw, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size }]) });
         }
         self.note_pending_write(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
         let value = self.recording_value();
@@ -3730,7 +3894,7 @@ impl NativeRenderer {
         self.flush_pending_writes(cb);
         self.transition(cb, &[ImageUse { texture: view.resource, mips: (view.a, 1), layers: (0, layers), layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL, stages: vk::PipelineStageFlags2::NONE }], false)?;
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: view.a, level_count: 1, base_array_layer: 0, layer_count: layers };
-        unsafe { self.gpu.device.cmd_clear_color_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { uint32: words }, &[range]) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_clear_color_image(cb, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { uint32: words }, &[range]) });
         self.mark_written(view.resource);
         Ok(())
     }
@@ -3757,7 +3921,7 @@ impl NativeRenderer {
         let layers = |mip, layer| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: layer, layer_count: 1 };
         let region = vk::ImageResolve { src_subresource: layers(src_mip, src_layer), src_offset: vk::Offset3D::default(), dst_subresource: layers(dst_mip, dst_layer), dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D { width: sw.min(dw), height: sh.min(dh), depth: 1 } };
-        unsafe { self.gpu.device.cmd_resolve_image(cb, src_raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_resolve_image(cb, src_raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) });
         self.mark_written(dst);
         Ok(())
     }
@@ -3768,7 +3932,7 @@ impl NativeRenderer {
         let (src_raw, dst_raw) = (self.buffer(Opcode::CopyRegion, src)?.raw, self.buffer(Opcode::CopyRegion, dst)?.raw);
         let cb = self.cb()?;
         self.flush_pending_writes(cb);
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, src_raw, dst_raw, &[vk::BufferCopy { src_offset, dst_offset, size }]) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer(cb, src_raw, dst_raw, &[vk::BufferCopy { src_offset, dst_offset, size }]) });
         self.note_pending_write(vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
         let value = self.recording_value();
         for id in [src, dst] { if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&id) { buffer.touch(value); } }
@@ -3808,7 +3972,8 @@ impl NativeRenderer {
             uses.push(ImageUse { texture: dst, mips: (region.dst_subresource.mip_level, 1), layers: layers(region.dst_subresource), layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL, stages: vk::PipelineStageFlags2::NONE });
         }
         self.transition(cb, &uses, false)?;
-        unsafe { self.gpu.device.cmd_copy_image(cb, src_raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, regions) };
+        let regions = regions.to_vec();
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_image(cb, src_raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) });
         self.mark_written(dst);
         Ok(())
     }
@@ -3920,7 +4085,7 @@ impl NativeRenderer {
                 ImageUse { texture: view.resource, mips: (pass.destination_mip, 1), layers: (pass.layer, 1), layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL, stages: vk::PipelineStageFlags2::NONE },
             ];
             self.transition(cb, &uses, false)?;
-            unsafe { self.gpu.device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR) };
+            self.rec.call(cb, move |device, cb| unsafe { device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR) });
         }
         self.mark_written(view.resource);
         Ok(())
@@ -3968,7 +4133,6 @@ impl NativeRenderer {
             ProxyCopy::DepthToFloat => (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::COLOR),
         };
         self.transition(cb, &[ImageUse { texture: source, mips: (0, mips), layers: (0, layers), layout: source_layout, stages: vk::PipelineStageFlags2::NONE }, ImageUse { texture: proxy, mips: (0, mips), layers: (0, layers), layout: proxy_layout, stages: vk::PipelineStageFlags2::NONE }], true)?;
-        let device = Rc::clone(&self.device);
         for layer in 0..layers {
             for mip in 0..mips {
                 let view = |format, aspect| ViewKey { format, kind: vk::ImageViewType::TYPE_2D, aspect, base_mip: mip, mips: 1, base_layer: layer, layers: 1, swizzle: 0 };
@@ -3976,11 +4140,12 @@ impl NativeRenderer {
                 let proxy_view = self.image_view(proxy, view(proxy_format, proxy_aspect))?;
                 let set = self.descriptor_set(set_layout, vec![(0, vk::DescriptorType::SAMPLED_IMAGE, Descriptor::Image { view: source_view, layout: source_layout })])?;
                 let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-                let target = [vk::RenderingAttachmentInfo::default().image_view(proxy_view).image_layout(proxy_layout).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
-                let info = vk::RenderingInfo::default().render_area(area).layer_count(1);
-                let info = match kind { ProxyCopy::FloatToDepth => info.depth_attachment(&target[0]), ProxyCopy::DepthToFloat => info.color_attachments(&target) };
-                unsafe {
+                let to_depth = matches!(kind, ProxyCopy::FloatToDepth);
+                self.rec.call(cb, move |device, cb| unsafe {
+                    let target = [vk::RenderingAttachmentInfo::default().image_view(proxy_view).image_layout(proxy_layout).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
+                    let info = vk::RenderingInfo::default().render_area(area).layer_count(1);
+                    let info = if to_depth { info.depth_attachment(&target[0]) } else { info.color_attachments(&target) };
                     device.cmd_begin_rendering(cb, &info);
                     device.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
                     device.cmd_set_scissor(cb, 0, &[area]);
@@ -3988,7 +4153,7 @@ impl NativeRenderer {
                     device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 1, &[set], &[]);
                     device.cmd_draw(cb, 3, 1, 0, 0);
                     device.cmd_end_rendering(cb);
-                }
+                });
             }
         }
         match kind { ProxyCopy::FloatToDepth => &mut self.depth_proxies, ProxyCopy::DepthToFloat => &mut self.float_proxies }.insert(source, (proxy, generation));
@@ -4021,8 +4186,8 @@ impl NativeRenderer {
         let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex_input).input_assembly_state(&assembly)
             .viewport_state(&viewport).rasterization_state(&rasterization).multisample_state(&multisample).depth_stencil_state(&depth_stencil)
             .color_blend_state(&color_blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
-        let created = unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], Some(callbacks())) };
-        unsafe { self.gpu.device.destroy_shader_module(vs, Some(callbacks())); self.gpu.device.destroy_shader_module(fs, Some(callbacks())); }
+        let created = unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], callbacks()) };
+        unsafe { self.gpu.device.destroy_shader_module(vs, callbacks()); self.gpu.device.destroy_shader_module(fs, callbacks()); }
         let pipeline = created.map_err(|(_, error)| RendererError::Vulkan(format!("proxy pipeline {kind:?}: {error}")))?[0];
         self.proxy_pipelines[kind as usize] = Some((pipeline, layout, set_layout));
         Ok((pipeline, layout, set_layout))
@@ -4054,7 +4219,7 @@ impl NativeRenderer {
         let corner = vk::Offset3D { x: width as i32, y: height as i32, z: 1 };
         let shown_corner = vk::Offset3D { x: shown_width as i32, y: shown_height as i32, z: 1 };
         let region = vk::ImageBlit { src_subresource: layers, src_offsets: [vk::Offset3D::default(), corner], dst_subresource: layers, dst_offsets: [vk::Offset3D::default(), shown_corner] };
-        unsafe { self.gpu.device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, shown_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, shown_raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST) });
         if let (Some(x), Some(y)) = (debug_number("probe_x"), debug_number("probe_y")) {
             if self.probe.is_none() {
                 let (buffer, memory) = self.gpu.create_buffer("show_rt pixel probe", 256, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu).map_err(RendererError::Vulkan)?;
@@ -4064,7 +4229,8 @@ impl NativeRenderer {
                 *probed = source;
                 let copy = vk::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: layers,
                     image_offset: vk::Offset3D { x: x.min(width - 1) as i32, y: y.min(height - 1) as i32, z: 0 }, image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 } };
-                unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[copy]) };
+                let buffer = *buffer;
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_image_to_buffer(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[copy]) });
             }
         }
         Ok(())
@@ -4137,18 +4303,18 @@ impl NativeRenderer {
                 let usage = [ImageUse { texture: p[0], mips: (region.image_subresource.mip_level, 1), layers: (region.image_subresource.base_array_layer, 1), layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL, stages: vk::PipelineStageFlags2::NONE }];
                 self.transition(cb, &usage, false)?;
                 let raw = self.texture(opcode, p[0])?.raw;
-                unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &[region]) };
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_image_to_buffer(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &[region]) });
             }
             Some((None, source_offset)) => {
                 let raw = self.buffer(opcode, p[0])?.raw;
-                unsafe { self.gpu.device.cmd_copy_buffer(cb, raw, staging, &[vk::BufferCopy { src_offset: source_offset, dst_offset: 0, size }]) };
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_copy_buffer(cb, raw, staging, &[vk::BufferCopy { src_offset: source_offset, dst_offset: 0, size }]) });
                 let value = self.recording_value();
                 if let Some(Resource::Buffer(buffer)) = self.resources.get_mut(&p[0]) { buffer.touch(value); }
             }
             None => unreachable!("readback has a source"),
         }
         let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+        self.rec.call(cb, move |device, cb| unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier)) });
         let blocking = flag.is_none();
         self.after_recorded_work(Completion::Readback { buffer: staging, memory: staging_memory, copy });
         if blocking {
@@ -4191,7 +4357,7 @@ impl NativeRenderer {
                 let slot = self.timestamps.reserve(&self.gpu.device)?;
                 let (pool, index) = self.timestamps.location(slot);
                 let cb = self.recording_cb()?;
-                unsafe { self.gpu.device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, index) };
+                self.rec.call(cb, move |device, cb| unsafe { device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, pool, index) });
                 self.after_recorded_work(Completion::Query { slots: vec![slot], timestamp: true, address, seq });
             }
             _ => {
@@ -4203,7 +4369,7 @@ impl NativeRenderer {
                 if let Some(recording) = self.recording.as_mut() {
                     if let Some(slot) = recording.open_query.take() {
                         let (pool, index) = self.occlusion.location(slot);
-                        unsafe { self.gpu.device.cmd_end_query(recording.cb, pool, index) };
+                        self.rec.end_query(recording.cb, pool, index);
                     }
                 }
                 self.after_recorded_work(Completion::Query { slots, timestamp: false, address, seq });
@@ -4260,13 +4426,22 @@ impl NativeRenderer {
             let surface = self.surface.as_mut().expect("surface");
             surface.configure(&mut self.gpu, width, height, srgb)?;
         }
-        let fps = self.frame_interval.map_or(0, |interval| (1.0 / interval.as_secs_f64()).round() as u32);
+        let cap_hz = self.frame_interval.map_or(0, |interval| (1.0 / interval.as_secs_f64()).round() as u32);
+        let now = Instant::now();
+        self.display_window.1 += 1;
+        if now.duration_since(self.display_window.0) >= DISPLAY_RATE_WINDOW {
+            let achieved = f64::from(self.display_window.1) / now.duration_since(self.display_window.0).as_secs_f64();
+            self.display_window = (now, 0);
+            self.display_hz = Some(display_rate(cap_hz, achieved, self.display_hz.unwrap_or(cap_hz)));
+        }
+        // `debug.gta5.display_hz N` overrides the refresh rate asked for (A/B switch).
+        static DISPLAY_HZ: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let fps = DISPLAY_HZ.get_or_init(|| debug_number("display_hz")).unwrap_or_else(|| self.display_hz.unwrap_or(cap_hz));
         if self.voted_fps != Some(fps) {
             let result = self.surface.as_ref().expect("surface").set_frame_rate(fps);
             log_line(&format!("window frame rate {fps}: {result}"));
             self.voted_fps = Some(fps);
         }
-        let now = Instant::now();
         // The first load stays uncapped: the engine streams part of it per frame (18.1 s capped vs ~14 s).
         let cap = self.frame_interval.filter(|_| self.report.world);
         self.paced_from = Some(match (cap, self.paced_from) {
@@ -4304,11 +4479,12 @@ impl NativeRenderer {
         let to_present = [vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::PRESENT_SRC_KHR).image(frame.image)
             .subresource_range(to_transfer[0].subresource_range)];
-        unsafe {
-            self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_transfer));
-            self.gpu.device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, frame.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::NEAREST);
-            self.gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_present));
-        }
+        let image = frame.image;
+        self.rec.call(cb, move |device, cb| unsafe {
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_transfer));
+            device.cmd_blit_image(cb, raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::NEAREST);
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_present));
+        });
         self.submit(opcode, Some((frame.acquired, frame.rendered)))?;
         let presented = self.surface.as_mut().expect("surface").present(&self.gpu, &frame);
         if let Err(error) = presented {
@@ -4350,6 +4526,16 @@ impl NativeRenderer {
                 passes.sort_by(|a, b| b.1.0.cmp(&a.1.0));
                 let top: Vec<String> = passes.iter().take(14).map(|(key, (ns, n))| format!("{key} {:.2} ms x{:.1}", *ns as f64 / 1e6 / frames, f64::from(*n) / frames)).collect();
                 log_line(&format!("pass profile: {:.2} ms GPU in {} pass shapes per frame over {} frames; {}", total as f64 / 1e6 / frames, passes.len(), self.pass_frames, top.join("; ")));
+                // The shader pairs of the two costliest passes, in pieces under Android's ~4 KB log line limit.
+                for (pass, _) in passes.iter().take(2) {
+                    let mut pairs: Vec<(&(String, String, String), &(u32, u64))> = self.pass_pairs.iter().filter(|(key, _)| &key.0 == *pass).collect();
+                    pairs.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+                    for chunk in pairs.chunks(40).take(3) {
+                        let text: Vec<String> = chunk.iter().map(|((_, vs, ps), (draws, vertices))| format!("{vs}/{ps} {:.1} {:.0}", f64::from(*draws) / frames, *vertices as f64 / frames)).collect();
+                        log_line(&format!("pass pairs: {pass}; {}", text.join("; ")));
+                    }
+                }
+                self.pass_pairs.clear();
                 self.pass_times.clear();
                 self.pass_frames = 0;
             }
@@ -4471,6 +4657,7 @@ fn depth_state_present(key: &PipelineKey) -> bool { key.depth != vk::Format::UND
 
 impl Drop for NativeRenderer {
     fn drop(&mut self) {
+        self.rec.wait_idle();
         unsafe { let _ = self.gpu.device.device_wait_idle(); }
         self.save_pipeline_cache();
         self.detach_surface();
@@ -4485,6 +4672,7 @@ impl Drop for NativeRenderer {
         for (_, pipeline) in self.compute_pipelines.drain() { self.garbage.push(value, Trash::Pipeline(pipeline.raw)); }
         for (pipeline, _, _) in self.proxy_pipelines.iter_mut().filter_map(Option::take) { self.garbage.push(value, Trash::Pipeline(pipeline)); }
         for (_, view) in self.views.drain() { self.garbage.push(value, Trash::View(view)); }
+        for (_, framebuffer) in self.framebuffers.drain() { self.garbage.push(value, Trash::Framebuffer(framebuffer)); }
         for ring in [&mut self.uniforms, &mut self.staging] { for chunk in ring.chunks.drain(..) { self.garbage.buffer(value, chunk.buffer, chunk.memory); } }
         if let Some(memory) = self.zero_vertex_memory.take() { self.garbage.buffer(value, self.zero_vertex, memory); }
         if let Some((buffer, memory, _)) = self.probe.take() { self.garbage.buffer(value, buffer, memory); }
@@ -4495,16 +4683,15 @@ impl Drop for NativeRenderer {
             for slot in &self.slots {
                 for pool in &slot.descriptor_pools { device.destroy_descriptor_pool(*pool, None); }
                 device.destroy_command_pool(slot.pool, None);
-                if let Some(profile) = &slot.profile { device.destroy_query_pool(profile.pool, Some(callbacks())); }
+                if let Some(profile) = &slot.profile { device.destroy_query_pool(profile.pool, callbacks()); }
             }
-            device.destroy_sampler(self.dummy_sampler, Some(callbacks()));
-            device.destroy_sampler(self.dummy_compare_sampler, Some(callbacks()));
+            device.destroy_sampler(self.dummy_sampler, callbacks());
+            device.destroy_sampler(self.dummy_compare_sampler, callbacks());
             for pool in self.occlusion.pools.iter().chain(&self.timestamps.pools) {
-                device.destroy_query_pool(*pool, Some(callbacks()));
+                device.destroy_query_pool(*pool, callbacks());
             }
-            device.destroy_pipeline_cache(self.pipeline_cache, Some(callbacks()));
+            for (_, render_pass) in self.render_passes.drain() { device.destroy_render_pass(render_pass, callbacks()); }
+            device.destroy_pipeline_cache(self.pipeline_cache, callbacks());
         }
     }
 }
-
-
