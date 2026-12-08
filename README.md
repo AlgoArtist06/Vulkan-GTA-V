@@ -2,7 +2,7 @@
 
 An unofficial native Android port of GTA V using Vulkan.
 
-Current release: 1.0.0.
+Current release: 1.0.1.
 The game runs on the phone.
 The desktop installers only prepare the files and install them on the phone over USB.
 
@@ -11,8 +11,8 @@ The desktop installers only prepare the files and install them on the phone over
 | | Minimum | Recommended |
 | --- | --- | --- |
 | Android | 12 | 12 or later |
-| CPU | Snapdragon 8 Gen 1 | Snapdragon 8 Gen 3 |
-| GPU | Adreno 730 | Adreno 750 |
+| CPU | 64-bit Snapdragon (ARMv8.2 or later) | Snapdragon 8 Gen 3 |
+| GPU | Adreno with Vulkan 1.3 | Adreno 750 |
 | RAM | 8 GB | 12 GB |
 | Free storage | 22 GB | 25 GB |
 
@@ -20,22 +20,22 @@ The installer checks the Android version, CPU type, Vulkan support, and free sto
 The GPU must support Vulkan 1.3, BC texture compression, and the Vulkan extensions `VK_EXT_custom_border_color` and `VK_EXT_robustness2`.
 Many Mali GPUs do not support BC textures, so the game does not start on them.
 
-The only tested phone is a Snapdragon Galaxy S24 with 8 GB of RAM.
-The minimum chip is the oldest Snapdragon that meets these GPU needs, but it has not been tested.
+The game was tested on a Snapdragon Galaxy S24 with 8 GB of RAM and on one phone with a Snapdragon chip older than the 8 Gen 1.
+Other Snapdragon phones that meet these GPU needs should work, but they have not been tested.
 The game uses about 6 GB of RAM, so on 8 GB phones Android can close it when other apps need memory.
 
 ## Downloads
 
-Download and extract the installer for your computer from [the 1.0.0 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v2026.10.19).
+Download and extract the installer for your computer from [the 1.0.1 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v1.0.1).
 
 | Computer | Installer | Run after extraction |
 | --- | --- | --- |
-| Windows x64 | [Windows ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA-V-Installer-windows.zip) | GTA-V-Installer.exe |
-| macOS 12 or later, Intel or Apple silicon | [macOS ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA-V-Installer-macOS.zip) | GTA V Installer.app |
-| Linux x64 with a desktop browser | [Linux tar.gz](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA-V-Installer-linux.tar.gz) | ./GTA-V-Installer |
+| Windows x64 | [Windows ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA-V-Installer-windows.zip) | GTA-V-Installer.exe |
+| macOS 12 or later, Intel or Apple silicon | [macOS ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA-V-Installer-macOS.zip) | GTA V Installer.app |
+| Linux x64 with a desktop browser | [Linux tar.gz](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA-V-Installer-linux.tar.gz) | ./GTA-V-Installer |
 
 The installer opens in your browser.
-It downloads [GTA-V.apk](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA-V.apk) and the [native menu patches](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA-V-native-patches.zip), checks your asset files, installs the APK, and copies the game data to the phone through Android Debug Bridge (ADB).
+It downloads [GTA-V.apk](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA-V.apk) and the [native menu patches](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA-V-native-patches.zip), checks your asset files, installs the APK, and copies the game data to the phone through Android Debug Bridge (ADB).
 You do not need the Android SDK or a compiler.
 
 The installers are not signed with a paid certificate, and the macOS app is not notarized.
@@ -47,8 +47,8 @@ Game assets are not included in this repository.
 You need GTA5Webport.zip (21,193,445,535 bytes).
 The installer reads the ZIP directly, so you do not need to extract it.
 
-- [Download the torrent file](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA5Webport-base.torrent).
-- Or paste this magnet link into your torrent client ([also available as text](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v2026.10.19/GTA5Webport-base.magnet.txt)):
+- [Download the torrent file](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA5Webport-base.torrent).
+- Or paste this magnet link into your torrent client ([also available as text](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.1/GTA5Webport-base.magnet.txt)):
 
 ```text
 magnet:?xt=urn:btih:57a4193cc3d3f069ce436fcda040ed4c705b76c7&dn=GTA5Webport.zip&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://open.stealth.si:80/announce&tr=udp://tracker.torrent.eu.org:451/announce&tr=udp://open.demonii.com:1337/announce&tr=udp://exodus.desync.com:6969/announce&tr=http://tracker2.dler.org:80/announce&tr=http://tracker.dler.com:6969/announce
@@ -77,7 +77,7 @@ See [INSTALL.md](INSTALL.md) for details and offline setup.
 
 ## Known limitations
 
-- The game has only been tested on a Samsung Galaxy S24. Other phones and GPU drivers may have problems.
+- The game has been tested on only two phones. Other phones and GPU drivers may have problems.
 - The Windows and Linux installers have not been tested on real Windows or Linux machines yet.
 - Some gameplay and graphics bugs remain.
 - The APK uses a development package name (`com.algoartist.gta5native.dev`) and debug signing.

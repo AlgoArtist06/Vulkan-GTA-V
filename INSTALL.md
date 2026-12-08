@@ -9,7 +9,7 @@ You need:
 - A phone that meets the [phone requirements](README.md#phone-requirements). The installer counts files that are already on the phone when it checks free storage.
 - GTA5Webport.zip, downloaded with the torrent or magnet link in the [README](README.md#assets). Do not extract it; the installer reads the ZIP directly.
 
-The game has only been tested on a Samsung Galaxy S24.
+The game has been tested on only two phones: a Samsung Galaxy S24 and one phone with a Snapdragon chip older than the 8 Gen 1.
 There is no iOS or desktop version of the game.
 
 ## Open the installer
@@ -55,7 +55,7 @@ Then click **Open GTA V on phone**.
 
 ## Offline setup and cache
 
-The installer downloads GTA-V.apk and GTA-V-native-patches.zip from the v2026.10.19 GitHub release.
+The installer downloads GTA-V.apk and GTA-V-native-patches.zip from the v1.0.1 GitHub release.
 Their SHA-256 checksums are built into the installer.
 Android Platform Tools comes from Google's current download, which is not pinned to one version.
 
@@ -64,9 +64,9 @@ You must already have the assets.
 
 | OS | Default cache folder |
 | --- | --- |
-| Windows | %LocalAppData%/Vulkan-GTA-V/2026.10.19/ |
-| macOS | ~/Library/Caches/Vulkan-GTA-V/2026.10.19/ |
-| Linux | ~/.cache/Vulkan-GTA-V/2026.10.19/ (or $XDG_CACHE_HOME/Vulkan-GTA-V/2026.10.19/) |
+| Windows | %LocalAppData%/Vulkan-GTA-V/1.0.1/ |
+| macOS | ~/Library/Caches/Vulkan-GTA-V/1.0.1/ |
+| Linux | ~/.cache/Vulkan-GTA-V/1.0.1/ (or $XDG_CACHE_HOME/Vulkan-GTA-V/1.0.1/) |
 
 The `--cache` option sets a different cache folder.
 The installer checks cached files before it uses them.
