@@ -22,6 +22,35 @@ Many Mali GPUs do not support BC textures, so the game does not start on them.
 
 The game was tested on a Snapdragon Galaxy S24 with 8 GB of RAM and on one phone with a Snapdragon chip older than the 8 Gen 1.
 Other Snapdragon phones that meet these GPU needs should work, but they have not been tested.
+
+### Supported chips
+
+These Snapdragon chips have a 64-bit ARMv8.2 CPU and an Adreno 700 or 800 series GPU.
+Their phones ship Vulkan 1.3 drivers, so they are expected to run the game.
+
+| Chip | GPU |
+| --- | --- |
+| Snapdragon 8 Elite Gen 5 | Adreno 840 |
+| Snapdragon 8 Elite | Adreno 830 |
+| Snapdragon 8s Gen 4 | Adreno 825 |
+| Snapdragon 8 Gen 3 (tested: Galaxy S24) | Adreno 750 |
+| Snapdragon 8s Gen 3 | Adreno 735 |
+| Snapdragon 8 Gen 2 | Adreno 740 |
+| Snapdragon 8+ Gen 1 | Adreno 730 |
+| Snapdragon 8 Gen 1 | Adreno 730 |
+| Snapdragon 7+ Gen 3 | Adreno 732 |
+| Snapdragon 7 Gen 4 | Adreno 722 |
+| Snapdragon 7 Gen 3 | Adreno 720 |
+| Snapdragon 7s Gen 3 | Adreno 810 |
+| Snapdragon 7+ Gen 2 | Adreno 725 |
+| Snapdragon 7s Gen 2 | Adreno 710 |
+| Snapdragon 6 Gen 1 | Adreno 710 |
+
+Chips with an Adreno 600 series GPU, such as the Snapdragon 7 Gen 1, 888, 870, 865, and 855, work only if the phone's driver reports Vulkan 1.3.
+Many of these phones have Vulkan 1.1 or 1.2 drivers, so the game does not start on them.
+To check a phone, install a Vulkan information app and look at the reported Vulkan version.
+Chips older than the Snapdragon 845 are not supported, because their CPUs are older than ARMv8.2.
+Phones with less than 8 GB of RAM are not supported on any chip.
 The game uses about 6 GB of RAM, so on 8 GB phones Android can close it when other apps need memory.
 
 ## Downloads
