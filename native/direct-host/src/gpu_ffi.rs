@@ -33,7 +33,6 @@ impl GtaNativeGpu {
 pub const GTA_NATIVE_GPU_OK: i32 = 0;
 pub const GTA_NATIVE_GPU_ERROR: i32 = -1;
 pub const GTA_NATIVE_GPU_INVALID_ARGUMENT: i32 = -2;
-pub const GTA_NATIVE_GPU_NOT_BOUND: i32 = -3;
 
 /// Create the dedicated Vulkan worker. Device creation is completed by bind,
 /// after the C engine supplies its heap and shader directory.
@@ -263,7 +262,7 @@ pub extern "C" fn gta_native_gpu_check(handle: *mut GtaNativeGpu) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta_native_gpu_stop(handle: *mut GtaNativeGpu) -> i32 {
     if handle.is_null() { return GTA_NATIVE_GPU_INVALID_ARGUMENT; }
-    let mut boxed = unsafe { Box::from_raw(handle) };
+    let boxed = unsafe { Box::from_raw(handle) };
     let result = boxed.host.lock().map_err(|_| "GPU host mutex poisoned".to_string()).and_then(|mut host| {
         host.take().ok_or_else(|| "GPU host is already stopped".to_string()).and_then(|host| host.shutdown().map_err(|error| error.to_string()))
     });

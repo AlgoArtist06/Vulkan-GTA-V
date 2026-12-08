@@ -786,31 +786,13 @@ impl Drop for HealthLifetime {
     }
 }
 
-/// `setprop debug.gta5.worker_cpus 7` (comma-separated CPU numbers): pins this thread to those cores (diagnostic).
-#[cfg(target_os = "android")]
-fn pin_worker() {
-    use std::ffi::{c_char, CStr};
-    unsafe extern "C" {
-        fn __system_property_get(name: *const c_char, value: *mut c_char) -> i32;
-        fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
-    }
-    let mut value = [0 as c_char; 92];
-    if unsafe { __system_property_get(c"debug.gta5.worker_cpus".as_ptr(), value.as_mut_ptr()) } <= 0 { return; }
-    let text = unsafe { CStr::from_ptr(value.as_ptr()) }.to_string_lossy().into_owned();
-    let mut mask = [0u64; 16];
-    for cpu in text.split(',').filter_map(|cpu| cpu.trim().parse::<usize>().ok()).filter(|cpu| *cpu < 1024) { mask[cpu / 64] |= 1 << (cpu % 64); }
-    if mask == [0; 16] { return; }
-    let result = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
-    crate::services::android_log_line(&format!("GPU worker pinned to CPUs {text}: {}", if result == 0 { "ok".to_string() } else { std::io::Error::last_os_error().to_string() }), false);
-}
-
 /// Panic messages go to stderr, which Android drops: log them (message and source line) before the default hook.
 fn log_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            crate::services::android_log_line(&format!("panic in {}: {info}", thread::current().name().unwrap_or("unnamed thread")), true);
+            crate::services::log_error(&format!("panic in {}: {info}", thread::current().name().unwrap_or("unnamed thread")));
             previous(info);
         }));
     });
@@ -819,8 +801,6 @@ fn log_panics() {
 fn worker(requests: Receiver<Request>, ready: SyncSender<Result<(), GpuHostError>>, health: Arc<WorkerHealth>) {
     log_panics();
     let _health_lifetime = HealthLifetime(Arc::clone(&health));
-    #[cfg(target_os = "android")]
-    pin_worker();
     if ready.send(Ok(())).is_err() {
         return;
     }

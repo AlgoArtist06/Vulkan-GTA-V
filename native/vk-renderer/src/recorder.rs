@@ -1,4 +1,4 @@
-//! Command recording on a second thread (`debug.gta5.record_thread`, on by default; 0 records on the worker).
+//! Command recording on a second thread (the worker records directly only if the thread cannot start).
 //!
 //! The renderer worker decodes the engine's commands and resolves every draw; about a quarter of its time is the
 //! driver recording those draws (vkCmdDrawIndexed, vkCmdBindVertexBuffers, ...). In threaded mode the worker queues
@@ -63,20 +63,18 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    pub(crate) fn new(device: ash::Device, threaded: bool) -> Self {
-        let thread = threaded.then(|| {
-            let (send, receive) = channel::<Batch>();
-            let (give_back, back) = channel::<Batch>();
-            let error = Arc::new(Mutex::new(None));
-            let (replay_device, replay_error) = (device.clone(), Arc::clone(&error));
-            let handle = std::thread::Builder::new().name("gta5-native-rec".into()).spawn(move || {
-                for mut batch in receive {
-                    replay(&replay_device, &mut batch, &replay_error);
-                    if give_back.send(batch).is_err() { break; }
-                }
-            }).ok();
-            Thread { batch: Batch::default(), send: handle.as_ref().map(|_| send), back, spare: Vec::new(), in_flight: 0, error, handle }
-        }).filter(|thread| thread.handle.is_some());
+    pub(crate) fn new(device: ash::Device) -> Self {
+        let (send, receive) = channel::<Batch>();
+        let (give_back, back) = channel::<Batch>();
+        let error = Arc::new(Mutex::new(None));
+        let (replay_device, replay_error) = (device.clone(), Arc::clone(&error));
+        let handle = std::thread::Builder::new().name("gta5-native-rec".into()).spawn(move || {
+            for mut batch in receive {
+                replay(&replay_device, &mut batch, &replay_error);
+                if give_back.send(batch).is_err() { break; }
+            }
+        }).ok();
+        let thread = handle.is_some().then(|| Thread { batch: Batch::default(), send: Some(send), back, spare: Vec::new(), in_flight: 0, error, handle });
         Self { device, thread }
     }
 

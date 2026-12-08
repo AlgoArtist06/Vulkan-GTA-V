@@ -1,7 +1,6 @@
 //! Browser-free native renderer: the engine's D3D11-style command ring recorded straight into Vulkan.
 
 mod attachments;
-mod dxvk_spirv;
 mod gpu;
 mod mipmaps;
 mod movie;
@@ -24,6 +23,6 @@ pub use protocol::{
     SharedMemoryError, SharedRingDecoder, SliceSharedMemory, COMMAND_HEADER_BYTES,
     MAX_RESOURCE_ID, RING_DATA_OFFSET, RING_HEADER_BYTES,
 };
-pub use renderer::{logging, NativeRenderer, ProcessReport, RendererError};
+pub use renderer::{NativeRenderer, ProcessReport, RendererError};
 pub use movie::{MovieFrameCallback, MovieFrameSource};
 pub use surface::{NativeSurface, SurfaceError};

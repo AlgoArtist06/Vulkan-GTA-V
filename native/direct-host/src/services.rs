@@ -6,7 +6,7 @@
 use crate::{audio_host::AudioWorker, io_host::{Heap, IoWorker}, memory::NativeMmapMemory, syscalls::{DispatchResult, DispatchValue, FsConfig, GuestMemory as SyscallMemory, SyscallService}};
 use gta5_native_input::{offsets as input_offsets, SHARED_BLOCK_SIZE};
 use gta5_native_platform::{AssetStore, GuestMemory as PlatformMemory, Manifest, SaveStore};
-use std::{ffi::{c_char, c_void, CStr, CString}, path::PathBuf, ptr, sync::{atomic::{AtomicU64, Ordering}, Mutex}, time::{Instant, SystemTime, UNIX_EPOCH}};
+use std::{ffi::{c_char, c_void, CStr, CString}, path::PathBuf, ptr, sync::{atomic::{AtomicU64, Ordering}, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
 #[cfg(target_os="android")]
 #[link(name="log")]
@@ -23,7 +23,6 @@ struct Host {
     heap:NativeMmapMemory,
     assets_root:PathBuf,
     saves_root:PathBuf,
-    started:Instant,
     manifest:Option<Vec<u8>>,
     fs:Option<SyscallService>,
     io:Option<IoWorker>,
@@ -65,23 +64,22 @@ impl Host {
         if let Some(audio)=&self.audio {audio.check().map_err(|error|format!("{error:#}"))?;}
         Ok(())
     }
-    fn read_string(&self,address:u64)->Result<String,String> {self.heap().read_c_string(address,4096).map_err(|error|error.message)}
-    fn log(&mut self,address:u64,hang:bool)->Result<(),String> {
+    fn log(&mut self,address:u64)->Result<(),String> {
         // Engine log text may carry non-UTF-8 bytes (localized strings): never fatal.
         let text=self.heap().read_c_text(address,4096).map_err(|error|error.message)?;
-        self.line(&text,hang);
+        self.line(&text);
         Ok(())
     }
-    /// Emscripten's out()/err(): wasm_print_line_js, wasm_hang_line_js and stdio all print lines.
-    fn line(&mut self,text:&str,hang:bool) {
+    /// Emscripten's out()/err(): wasm_print_line_js, wasm_hang_line_js and stdio all print lines. The title
+    /// screen shows the latest ones while the game loads.
+    fn line(&mut self,text:&str) {
         if self.app_lines.len()==APP_LINES {self.app_lines.pop_front();}
         self.app_lines.push_back(text.to_owned());
-        if gta5_native_renderer::logging() {android_log_line(text,hang);}
     }
     fn flush_stdio(&mut self)->Result<(),String> {
         let fs=self.fs()?;let (stdout,stderr)=(fs.take_stdout(),fs.take_stderr());
-        for line in stdio_lines(&mut self.stdout_line,&stdout) {self.line(&line,false);}
-        for line in stdio_lines(&mut self.stderr_line,&stderr) {self.line(&line,true);}
+        for line in stdio_lines(&mut self.stdout_line,&stdout) {self.line(&line);}
+        for line in stdio_lines(&mut self.stderr_line,&stderr) {self.line(&line);}
         Ok(())
     }
     fn publish_input(&mut self,address:u64)->Result<(),String> {
@@ -147,8 +145,8 @@ impl Host {
             "emscripten_get_now"=>Ok((now_ms()).to_bits()),
             "emscripten_num_logical_cores"=>Ok(engine_cores()),
             "wasm_module_int_js"=>{need(args,2,name)?;let _=self.heap().read_c_text(args[0],4096).map_err(|error|error.message)?;Ok(args[1] as u32 as u64)}
-            "wasm_print_line_js"=>{need(args,1,name)?;self.log(args[0],false)?;Ok(0)}
-            "wasm_hang_line_js"=>{need(args,1,name)?;self.log(args[0],true)?;Ok(0)}
+            "wasm_print_line_js"=>{need(args,1,name)?;self.log(args[0])?;Ok(0)}
+            "wasm_hang_line_js"=>{need(args,1,name)?;self.log(args[0])?;Ok(0)}
             "emscripten_check_blocking_allowed"=>Ok(0),
             "wasm_has_page_js"=>Ok(1),
             "wasm_input_publish_js"=>{need(args,1,name)?;self.publish_input(args[0])?;Ok(0)}
@@ -218,14 +216,14 @@ fn focus_state(code:i32,value:f32,value2:f32)->Result<bool,String> {
 }
 
 #[cfg(target_os="android")]
-pub(crate) fn android_log_line(text:&str,hang:bool) {
+pub(crate) fn log_error(text:&str) {
     let Ok(text)=CString::new(text) else {return;};
     const TAG:&[u8]=b"GtaDirectEngine\0";
-    unsafe {let _=__android_log_write(if hang {6} else {4},TAG.as_ptr().cast(),text.as_ptr());}
+    unsafe {let _=__android_log_write(6,TAG.as_ptr().cast(),text.as_ptr());}
 }
 
 #[cfg(not(target_os="android"))]
-pub(crate) fn android_log_line(_text:&str,_hang:bool) {}
+pub(crate) fn log_error(_text:&str) {}
 
 fn publish_viewport(heap:&NativeMmapMemory,base:u64,width:u32,height:u32)->Result<(),String> {
     let (width,height)=normalize_viewport(width,height)?;
@@ -337,21 +335,11 @@ thread_local!{static LAST_ERROR:std::cell::RefCell<Vec<u8>>=const{std::cell::Ref
 /// Cores the engine sizes its worker pools by: 3/8 of the phone's (at least 2). The engine sizes its pools for a PC;
 /// with all 8 S24 cores its 82 threads woke 9,100 times/s; reporting 4 (65 threads, 5,700 wake-ups/s) ran the 44 C
 /// plateau GPU 6.7% faster with 6.7% more FPS, and 3 (59 threads, 4,800/s) another 3.8% and 2.0%
-/// (evidence/clock-hillclimb-2026-10-21, H1 and H7). `debug.gta5.cores N` overrides it.
+/// (evidence/clock-hillclimb-2026-10-21, H1 and H7).
 fn engine_cores()->u64 {
     let phone=std::thread::available_parallelism().map(|count|count.get() as u64).unwrap_or(1);
-    debug_property("debug.gta5.cores").and_then(|text|text.trim().parse::<u64>().ok()).filter(|cores|(1..=phone).contains(cores)).unwrap_or((phone*3/8).max(2).min(phone))
+    (phone*3/8).max(2).min(phone)
 }
-#[cfg(target_os="android")]
-fn debug_property(name:&str)->Option<String> {
-    unsafe extern "C" {fn __system_property_get(name:*const c_char,value:*mut c_char)->i32;}
-    let name=CString::new(name).ok()?;
-    let mut value=[0 as c_char;92];
-    if unsafe{__system_property_get(name.as_ptr(),value.as_mut_ptr())}<=0 {return None;}
-    Some(unsafe{CStr::from_ptr(value.as_ptr())}.to_string_lossy().into_owned())
-}
-#[cfg(not(target_os="android"))]
-fn debug_property(_name:&str)->Option<String> {None}
 fn now_ms()->f64 {SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()*1000.0}
 fn need(args:&[u64],count:usize,name:&str)->Result<(),String> {if args.len()<count{Err(format!("{name} needs {count} arguments"))}else{Ok(())}}
 fn set_error(message:String) {LAST_ERROR.with(|error|*error.borrow_mut()=message.into_bytes());}
@@ -365,7 +353,7 @@ pub unsafe extern "C" fn gta_native_services_create(base:*mut c_void,reserved:us
         let saves=unsafe{CStr::from_ptr(saves)}.to_str().map_err(|_|"save root is not UTF-8")?;
         let heap=unsafe{NativeMmapMemory::from_raw_with_size(base.cast(),reserved,logical_size)}.map_err(|error|error.to_string())?;
         let saves_root=PathBuf::from(saves);
-        Ok(Services{host:Mutex::new(Host{heap,assets_root:PathBuf::from(assets),saves_root,started:Instant::now(),manifest:None,fs:None,io:None,audio:None,input_address:None,viewport:(1,1),focused:true,locked:true,stdout_line:Vec::new(),stderr_line:Vec::new(),start_mode:0,app_lines:std::collections::VecDeque::new()})})
+        Ok(Services{host:Mutex::new(Host{heap,assets_root:PathBuf::from(assets),saves_root,manifest:None,fs:None,io:None,audio:None,input_address:None,viewport:(1,1),focused:true,locked:true,stdout_line:Vec::new(),stderr_line:Vec::new(),start_mode:0,app_lines:std::collections::VecDeque::new()})})
     })();
     match result {Ok(services)=>Box::into_raw(Box::new(services)),Err(_)=>ptr::null_mut()}
 }

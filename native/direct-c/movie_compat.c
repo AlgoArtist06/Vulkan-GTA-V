@@ -9,12 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#ifdef __ANDROID__
-#include <android/log.h>
-#define MOVIE_LOG(...) ((void)__android_log_print(ANDROID_LOG_INFO,"GtaNativeMovie",__VA_ARGS__))
-#else
-#define MOVIE_LOG(...) ((void)0)
-#endif
 
 #define MOVIE_TABLE 28366640u
 #define MOVIE_COUNT 28366648u
@@ -34,7 +28,6 @@ typedef struct {
   GtaMovieDecoder *decoder;
   int pending_seek_kind;
   float pending_seek_value;
-  int reported_ready,reported_failure;
 } Movie;
 typedef struct { GtaMovieManager *manager;unsigned slot; } MovieNotifyRef;
 struct GtaMovieManager {
@@ -46,9 +39,6 @@ struct GtaMovieManager {
   Movie slots[MOVIE_LIMIT];
   MovieNotifyRef notify[MOVIE_LIMIT];
   const _Atomic bool *stop_requested;
-#ifdef __ANDROID__
-  _Atomic uint32_t seen_operations;
-#endif
 };
 
 static int stopped(GtaMovieManager *m) {return m->stop_requested&&atomic_load_explicit(m->stop_requested,memory_order_acquire);}
@@ -130,8 +120,6 @@ static void close_movie(GtaMovieManager *m,w2c_gta5__native *instance,uint32_t h
   pthread_mutex_lock(&m->mutex);Movie *entry=find(m,hash);
   if(!entry){pthread_mutex_unlock(&m->mutex);return;}
   Movie saved=*entry;memset(entry,0,sizeof(*entry));
-  MOVIE_LOG("close hash=%08x movie=%llu bw=%llu fake=%llu",hash,
-      (unsigned long long)saved.movie,(unsigned long long)saved.bw,(unsigned long long)saved.fake);
   if(read64(m,saved.movie)==saved.bw) {
     uint8_t *record=span(m,saved.movie,MOVIE_STRIDE);if(record)memset(record,0,MOVIE_STRIDE);
   }
@@ -149,13 +137,6 @@ static void publish_status(GtaMovieManager *m,Movie *entry,const GtaMovieStatus 
   if(!entry->fake||!entry->bw||read64(m,entry->movie)!=entry->bw||read64(m,entry->bw)!=entry->fake||
       read32(m,entry->movie+24)!=entry->hash||read32(m,entry->fake+36)!=MOVIE_MAGIC||
       read32(m,entry->fake+44)!=entry->generation)return;
-  if(s->ready&&!entry->reported_ready) {
-    entry->reported_ready=1;
-    MOVIE_LOG("ready hash=%08x size=%ux%u",entry->hash,s->width,s->height);
-  }
-  if(s->failed&&!entry->reported_failure) {
-    entry->reported_failure=1;MOVIE_LOG("failed hash=%08x reason=%s",entry->hash,s->error);
-  }
   if(s->width&&s->height){write32(m,entry->fake,s->width);write32(m,entry->fake+4,s->height);}
   if(s->duration_us>0)write32(m,entry->fake+8,(uint32_t)fmax(1,round((double)s->duration_us*30000/1001000000.0)));
   write32(m,entry->fake+12,(uint32_t)fmin(read32(m,entry->fake+8),fmax(0,round((double)s->position_us*30000/1001000000.0))));
@@ -231,8 +212,6 @@ static uint32_t open_movie(GtaMovieManager *m,w2c_gta5__native *instance,uint64_
   memcpy(span(m,movie+28,64),name,strlen(name)+1);write32(m,movie+100,1);write32(m,movie+116,UINT32_MAX);
   write64(m,movie,bw);write32(m,movie+24,hash);
   unsigned slot=(unsigned)(entry-m->slots);
-  MOVIE_LOG("open name=%s hash=%08x slot=%u movie=%llu bw=%llu fake=%llu",name,hash,slot,
-      (unsigned long long)movie,(unsigned long long)bw,(unsigned long long)fake);
   pthread_mutex_unlock(&m->mutex);
   gta_movie_decoder_notify(decoder,decoded_progress,&m->notify[slot]);
   return hash;
@@ -296,15 +275,6 @@ static void tick(GtaMovieManager *m,w2c_gta5__native *instance) {
 
 uint32_t gta_movie_manager_call(GtaMovieManager *m,w2c_gta5__native *instance,uint32_t op,uint64_t a,uint64_t b) {
   if(!m||!instance)return 0;
-#ifdef __ANDROID__
-  /* At most one line per operation per session, including the per-frame Tick. */
-  if(op<32) {
-    uint32_t bit=1u<<op;
-    if(!(atomic_load_explicit(&m->seen_operations,memory_order_relaxed)&bit)&&
-        !(atomic_fetch_or_explicit(&m->seen_operations,bit,memory_order_relaxed)&bit))
-      MOVIE_LOG("first operation=%u a=%llu b=%llu",op,(unsigned long long)a,(unsigned long long)b);
-  }
-#endif
   if(stopped(m)&&op!=3&&op!=4)return 0;
   if(op==1)return open_movie(m,instance,a);
   if(op==2){tick(m,instance);return 0;}

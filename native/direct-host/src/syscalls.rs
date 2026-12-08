@@ -130,9 +130,6 @@ pub trait GuestMemory {
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
-    fn read_i64(&self, offset: u64) -> Result<i64, SyscallError> {
-        Ok(self.read_u64(offset)? as i64)
-    }
     fn write_u16(&self, offset: u64, value: u16) -> Result<(), SyscallError> {
         self.write_bytes(offset, &value.to_le_bytes())
     }
@@ -353,7 +350,6 @@ struct TimeParts {
 /// Filesystem and time import state.  `dispatch` mutates only this service;
 /// guest memory stays behind the narrow `GuestMemory` trait.
 pub struct SyscallService {
-    config: FsConfig,
     userdata_root: PathBuf,
     game_root: Option<PathBuf>,
     sandbox_root: Option<PathBuf>,
@@ -383,7 +379,6 @@ impl SyscallService {
         let cwd = normalize_virtual_path("/", &config.cwd)
             .map_err(|errno| SyscallError::memory(format!("invalid cwd (errno {errno})")))?;
         let mut service = Self {
-            config,
             userdata_root,
             game_root,
             sandbox_root,
@@ -403,27 +398,12 @@ impl SyscallService {
         Ok(service)
     }
 
-    pub fn config(&self) -> &FsConfig {
-        &self.config
-    }
-
-    pub fn set_stdin(&mut self, bytes: Vec<u8>) {
-        self.stdin = bytes;
-        if let Some(entry) = self.fds.get_mut(&0) {
-            entry.stdin_pos = 0;
-        }
-    }
-
     pub fn take_stdout(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.stdout)
     }
 
     pub fn take_stderr(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.stderr)
-    }
-
-    pub fn cwd(&self) -> &str {
-        &self.cwd
     }
 
     /// Dispatch an exact import name.  Syscall imports return negative errno;

@@ -59,7 +59,6 @@ pub struct PresentTarget {
 pub enum SurfaceError {
     NullSurface,
     NullWindow,
-    UnsupportedPlatform,
     InvalidHandle,
     InvalidSize,
     NotAttached,
@@ -75,7 +74,6 @@ impl fmt::Display for SurfaceError {
         match self {
             Self::NullSurface => f.write_str("Java Surface is null"),
             Self::NullWindow => f.write_str("ANativeWindow_fromSurface returned null"),
-            Self::UnsupportedPlatform => f.write_str("ANativeWindow is available only on Android"),
             Self::InvalidHandle => f.write_str("native surface handle is null or invalid"),
             Self::InvalidSize => f.write_str("surface size must be non-zero"),
             Self::NotAttached => f.write_str("surface is detached"),
@@ -107,10 +105,6 @@ impl Default for SurfaceLifecycle {
 }
 
 impl SurfaceLifecycle {
-    pub fn state(&self) -> SurfaceState {
-        self.state
-    }
-
     pub fn size(&self) -> Option<(u32, u32)> {
         self.size
     }
@@ -200,11 +194,6 @@ impl NativeSurfaceBridge {
         Ok(Self { window, lifecycle: SurfaceLifecycle::default() })
     }
 
-    #[cfg(not(target_os = "android"))]
-    pub unsafe fn from_owned_anative_window(_window: *mut c_void) -> Result<Self, SurfaceError> {
-        Err(SurfaceError::UnsupportedPlatform)
-    }
-
     #[cfg(target_os = "android")]
     pub fn from_surface(env: &mut JNIEnv<'_>, surface: &JObject<'_>) -> Result<Self, SurfaceError> {
         if surface.as_raw().is_null() {
@@ -215,16 +204,8 @@ impl NativeSurfaceBridge {
         unsafe { Self::from_owned_anative_window(window.cast()) }
     }
 
-    pub fn state(&self) -> SurfaceState {
-        self.lifecycle.state()
-    }
-
     pub fn size(&self) -> Option<(u32, u32)> {
         self.lifecycle.size()
-    }
-
-    pub fn window_ptr(&self) -> *mut c_void {
-        self.window.as_ptr().cast()
     }
 
     pub fn window_address(&self) -> usize {
@@ -335,95 +316,6 @@ fn restore_surface_entry(id: u64, entry: SurfaceEntry) -> Result<(), SurfaceErro
             Err(error)
         }
     }
-}
-
-/// Register the active GPU worker and attach all surfaces created before the
-/// engine was ready. Calls block until each worker request is acknowledged.
-#[cfg(target_os = "android")]
-pub fn register_gpu_host(control: GpuHostControl) -> Result<(), SurfaceError> {
-    let entries: Vec<(u64, usize, Option<(u32, u32)>)> = {
-        let mut surfaces = lock_registry()?;
-        if surfaces.host.is_some() {
-            return Err(SurfaceError::Gpu("native GPU host is already registered".to_string()));
-        }
-        // Publish the control handle before waiting. A SurfaceView created
-        // during registration then gets the same lifetime guard and control
-        // path instead of racing an unregistered host.
-        surfaces.host = Some(control.clone());
-        surfaces
-            .entries
-            .iter()
-            .map(|(id, entry)| (*id, entry.bridge.window_address(), entry.bridge.size()))
-            .collect()
-    };
-    for (_id, window_address, size) in entries {
-        if let Err(error) = control.attach_surface(window_address) {
-            let detached = control.detach_surface().is_ok();
-            let mut surfaces = lock_registry()?;
-            for entry in surfaces.entries.values_mut() {
-                entry.gpu = if detached { None } else { Some(control.clone()) };
-            }
-            if detached { surfaces.host = None; }
-            return Err(gpu_error(error));
-        }
-        // Record the current id before resize. A failed resize must also
-        // detach this just-attached window; otherwise the renderer keeps a
-        // raw pointer after the registry reports failure.
-        if let Some((width, height)) = size {
-            if let Err(error) = control.resize_surface(width, height) {
-                let detached = control.detach_surface().is_ok();
-                let mut surfaces = lock_registry()?;
-                for entry in surfaces.entries.values_mut() {
-                    entry.gpu = if detached { None } else { Some(control.clone()) };
-                }
-                if detached {
-                    surfaces.host = None;
-                }
-                return Err(gpu_error(error));
-            }
-        }
-    }
-    let mut surfaces = lock_registry()?;
-    for entry in surfaces.entries.values_mut() {
-        entry.gpu = Some(control.clone());
-    }
-    surfaces.host = Some(control);
-    Ok(())
-}
-
-/// Detach every registered surface before dropping the worker.
-#[cfg(target_os = "android")]
-pub fn unregister_gpu_host() -> Result<(), SurfaceError> {
-    let targets: Vec<(u64, GpuHostControl)> = {
-        let surfaces = lock_registry()?;
-        surfaces
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| entry.gpu.clone().map(|control| (*id, control)))
-            .collect()
-    };
-    let mut detached = Vec::new();
-    let mut first_error = None;
-    for (id, control) in targets {
-        match control.detach_surface() {
-            Ok(()) => detached.push(id),
-            Err(error) if first_error.is_none() => first_error = Some(gpu_error(error)),
-            Err(_) => {}
-        }
-    }
-    let mut surfaces = lock_registry()?;
-    for id in detached {
-        if let Some(entry) = surfaces.entries.get_mut(&id) {
-            entry.gpu = None;
-        }
-    }
-    if let Some(error) = first_error {
-        // Keep the host and failed entries registered. Their NDK references
-        // remain live so a delayed worker detach cannot use freed memory.
-        return Err(error);
-    }
-    surfaces.host = None;
-    Ok(())
 }
 
 #[cfg(target_os = "android")]

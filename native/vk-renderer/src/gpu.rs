@@ -4,8 +4,7 @@ use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings, MemoryLocation};
 use std::collections::HashMap;
-use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::CStr;
 
 pub(crate) const BIND_VERTEX: u32 = 1;
 pub(crate) const BIND_INDEX: u32 = 2;
@@ -19,62 +18,6 @@ pub(crate) const MISC_DRAW_INDIRECT: u32 = 0x10;
 /// Resources at least this large get their own `VkDeviceMemory`; smaller ones share 32 MiB blocks.
 const DEDICATED_BYTES: u64 = 8 << 20;
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
-
-/// The wgpu path mapped 16-bit UNORM textures to float (`debug.gta5.legacy`).
-pub(crate) static LEGACY_FORMATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Bytes the Vulkan driver holds in host memory through our allocation callbacks (0 unless `debug.gta5.driver_heap`).
-static DRIVER_HEAP: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn driver_heap_bytes() -> u64 { DRIVER_HEAP.load(Ordering::Relaxed) as u64 }
-
-/// Each driver allocation is preceded by a header holding its total size and alignment.
-const HEADER: usize = 16;
-
-unsafe extern "system" fn driver_alloc(_: *mut c_void, size: usize, align: usize, _: vk::SystemAllocationScope) -> *mut c_void {
-    let align = align.max(HEADER);
-    let Ok(layout) = std::alloc::Layout::from_size_align(size + align, align) else { return std::ptr::null_mut() };
-    let base = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) };
-    if base.is_null() { return std::ptr::null_mut(); }
-    DRIVER_HEAP.fetch_add(size + align, Ordering::Relaxed);
-    let user = unsafe { base.add(align) };
-    unsafe { (user as *mut usize).sub(2).write(size + align); (user as *mut usize).sub(1).write(align); }
-    user.cast()
-}
-
-unsafe extern "system" fn driver_free(_: *mut c_void, memory: *mut c_void) {
-    if memory.is_null() { return; }
-    let user = memory as *mut usize;
-    let (total, align) = unsafe { (user.sub(2).read(), user.sub(1).read()) };
-    DRIVER_HEAP.fetch_sub(total, Ordering::Relaxed);
-    unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, (memory as *mut u8).sub(align), std::alloc::Layout::from_size_align_unchecked(total, align)); }
-}
-
-unsafe extern "system" fn driver_realloc(data: *mut c_void, original: *mut c_void, size: usize, align: usize, scope: vk::SystemAllocationScope) -> *mut c_void {
-    if original.is_null() { return unsafe { driver_alloc(data, size, align, scope) }; }
-    if size == 0 { unsafe { driver_free(data, original) }; return std::ptr::null_mut(); }
-    let old = unsafe { (original as *mut usize).sub(2).read() - (original as *mut usize).sub(1).read() };
-    let moved = unsafe { driver_alloc(data, size, align, scope) };
-    if !moved.is_null() {
-        unsafe { std::ptr::copy_nonoverlapping(original as *const u8, moved as *mut u8, old.min(size)); driver_free(data, original); }
-    }
-    moved
-}
-
-/// The allocator every Vulkan object is created and destroyed with. The driver's own by default: through these
-/// counting callbacks, every render pass begun and every command pool reset cost malloc/free calls, 5.6% of the
-/// frame-limiting worker (evidence/worker-hillclimb-2026-10-21). `debug.gta5.driver_heap 1` (diagnostic, read once)
-/// counts the driver's host memory for the memory report.
-pub(crate) fn callbacks() -> Option<&'static vk::AllocationCallbacks<'static>> {
-    static CALLBACKS: std::sync::OnceLock<Option<SendCallbacks>> = std::sync::OnceLock::new();
-    CALLBACKS.get_or_init(|| crate::renderer::debug_switch("driver_heap", false).then(|| SendCallbacks(vk::AllocationCallbacks::default()
-        .pfn_allocation(Some(driver_alloc)).pfn_reallocation(Some(driver_realloc)).pfn_free(Some(driver_free))))).as_ref().map(|callbacks| &callbacks.0)
-}
-
-struct SendCallbacks(vk::AllocationCallbacks<'static>);
-// SAFETY: the callbacks hold no user data; the functions are thread-safe.
-unsafe impl Send for SendCallbacks {}
-unsafe impl Sync for SendCallbacks {}
 
 pub(crate) struct Gpu {
     _entry: ash::Entry,
@@ -97,8 +40,6 @@ pub(crate) struct Gpu {
     /// Unbound D3D slots can be null descriptors (reads return zero, as in D3D).
     pub null_descriptor: bool,
     filterable: std::cell::RefCell<HashMap<vk::Format, bool>>,
-    /// `debug.gta5.legacy`: the wgpu path's approximations (diagnostic A/B only).
-    pub legacy: bool,
 }
 
 impl Gpu {
@@ -106,7 +47,7 @@ impl Gpu {
         let entry = ash::Entry::linked();
         let app = vk::ApplicationInfo::default().application_name(c"gta5-native").api_version(vk::API_VERSION_1_3);
         let instance_extensions = [ash::khr::surface::NAME.as_ptr(), ash::khr::android_surface::NAME.as_ptr()];
-        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&instance_extensions), callbacks()) }
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&instance_extensions), None) }
             .map_err(|error| format!("vkCreateInstance: {error}"))?;
         let physical = unsafe { instance.enumerate_physical_devices() }.map_err(|error| format!("vkEnumeratePhysicalDevices: {error}"))?
             .into_iter().next().ok_or("no Vulkan physical device")?;
@@ -124,44 +65,33 @@ impl Gpu {
         let extensions: Vec<*const std::ffi::c_char> = required.iter().map(|name| name.as_ptr()).collect();
 
         let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut supported_robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-        let mut supported_features = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported12).push_next(&mut supported13).push_next(&mut supported_robust);
+        let mut supported_features = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported12).push_next(&mut supported_robust);
         unsafe { instance.get_physical_device_features2(physical, &mut supported_features) };
         // Vulkan allows adjacency topologies only with this feature on.
         let geometry_shader = supported_features.features.geometry_shader == vk::TRUE;
-        // DXVK's SPIR-V declares these; only `debug.gta5.shader_path=dxvk` turns them on (no A/B measured them alone).
-        let dxvk = crate::renderer::debug_string("shader_path").as_deref() == Some("dxvk");
-        let mut core = supported_features.features;
-        if !dxvk { core = vk::PhysicalDeviceFeatures::default(); }
-        let (memory_model, demote) = (dxvk && supported12.vulkan_memory_model == vk::TRUE, dxvk && supported13.shader_demote_to_helper_invocation == vk::TRUE);
         let host_query_reset = supported12.host_query_reset == vk::TRUE;
         let null_descriptor = supported_robust.null_descriptor == vk::TRUE;
-        // `setprop debug.gta5.robust 0` (A/B switch): no shader bounds checks on buffer and image access. WebGPU
-        // requires them; Direct3D 11 only defines out-of-range buffer reads as zero. Null descriptors stay on.
-        let bounds_checked = crate::renderer::debug_switch("robust", true);
-        let robust_buffer_access2 = bounds_checked && supported_robust.robust_buffer_access2 == vk::TRUE;
+        // Shader bounds checks on buffer and image access, as WebGPU requires (Direct3D 11 only defines
+        // out-of-range buffer reads as zero).
+        let robust_buffer_access2 = supported_robust.robust_buffer_access2 == vk::TRUE;
         let base = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(true).dual_src_blend(true).independent_blend(true).sampler_anisotropy(true)
             .shader_clip_distance(true).image_cube_array(true).draw_indirect_first_instance(true)
             .fragment_stores_and_atomics(true).vertex_pipeline_stores_and_atomics(true).depth_bias_clamp(true)
-            .depth_clamp(true).robust_buffer_access(bounds_checked).multi_draw_indirect(true).geometry_shader(geometry_shader)
-            .shader_cull_distance(core.shader_cull_distance == vk::TRUE).sample_rate_shading(core.sample_rate_shading == vk::TRUE)
-            .shader_image_gather_extended(core.shader_image_gather_extended == vk::TRUE).shader_resource_min_lod(core.shader_resource_min_lod == vk::TRUE);
+            .depth_clamp(true).robust_buffer_access(true).multi_draw_indirect(true).geometry_shader(geometry_shader);
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).host_query_reset(host_query_reset)
-            .separate_depth_stencil_layouts(true).uniform_buffer_standard_layout(true).scalar_block_layout(true)
-            .vulkan_memory_model(memory_model);
+            .separate_depth_stencil_layouts(true).uniform_buffer_standard_layout(true).scalar_block_layout(true);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true)
-            .robust_image_access(bounds_checked).shader_zero_initialize_workgroup_memory(true).maintenance4(true)
-            .shader_demote_to_helper_invocation(demote);
+            .robust_image_access(true).shader_zero_initialize_workgroup_memory(true).maintenance4(true);
         let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default().custom_border_colors(true).custom_border_color_without_format(true);
         let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(robust_buffer_access2).null_descriptor(null_descriptor);
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let create = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&base)
             .push_next(&mut v11).push_next(&mut v12).push_next(&mut v13).push_next(&mut border).push_next(&mut robust);
-        let device = unsafe { instance.create_device(physical, &create, callbacks()) }.map_err(|error| format!("vkCreateDevice: {error}"))?;
+        let device = unsafe { instance.create_device(physical, &create, None) }.map_err(|error| format!("vkCreateDevice: {error}"))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(), device: device.clone(), physical_device: physical,
@@ -172,14 +102,14 @@ impl Gpu {
             allocation_sizes: AllocationSizes::new(32 << 20, 16 << 20),
         }).map_err(|error| format!("GPU allocator: {error}"))?;
         let mut timeline_type = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-        let timeline = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type), callbacks()) }.map_err(|error| error.to_string())?;
+        let timeline = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type), None) }.map_err(|error| error.to_string())?;
         Ok(Self {
             surface_fn: ash::khr::surface::Instance::new(&entry, &instance),
             android_surface_fn: ash::khr::android_surface::Instance::new(&entry, &instance),
             swapchain_fn: ash::khr::swapchain::Device::new(&instance, &device),
             _entry: entry, instance, physical, device, queue, family, props,
             allocator: std::mem::ManuallyDrop::new(allocator), timeline, submitted: 0, completed: 0, refreshed: std::time::Instant::now(), host_query_reset, null_descriptor,
-            filterable: Default::default(), legacy: crate::renderer::debug_switch("legacy", false),
+            filterable: Default::default(),
         })
     }
 
@@ -221,12 +151,12 @@ impl Gpu {
 
     /// A buffer in host-visible device-local memory, persistently mapped (this phone's memory is unified).
     pub fn create_buffer(&mut self, name: &str, size: u64, usage: vk::BufferUsageFlags, location: MemoryLocation) -> Result<(vk::Buffer, Allocation), String> {
-        let buffer = unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), callbacks()) }
+        let buffer = unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None) }
             .map_err(|error| format!("vkCreateBuffer {name}: {error}"))?;
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let allocation = match self.allocate(name, requirements, location, true, AllocationScheme::DedicatedBuffer(buffer)) {
             Ok(allocation) => allocation,
-            Err(error) => { unsafe { self.device.destroy_buffer(buffer, callbacks()) }; return Err(error); }
+            Err(error) => { unsafe { self.device.destroy_buffer(buffer, None) }; return Err(error); }
         };
         unsafe { self.device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) }.map_err(|error| format!("bind {name}: {error}"))?;
         Ok((buffer, allocation))
@@ -239,42 +169,16 @@ impl Gpu {
             properties.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
         })
     }
-
-    /// Allocator blocks grouped by size: count, capacity and used MiB, and the allocation names inside them.
-    pub fn block_report(&self) -> String {
-        let report = self.allocator.generate_report();
-        let mut groups: std::collections::BTreeMap<u64, (u32, u64, u64, HashMap<String, u64>)> = Default::default();
-        for block in &report.blocks {
-            let entry = groups.entry(block.size).or_default();
-            entry.0 += 1;
-            entry.1 += block.size;
-            for allocation in &report.allocations[block.allocations.clone()] {
-                entry.2 += allocation.size;
-                *entry.3.entry(allocation.name.clone()).or_default() += allocation.size;
-            }
-        }
-        groups.iter().rev().map(|(size, (count, capacity, used, names))| {
-            let mut names: Vec<_> = names.iter().collect();
-            names.sort_by(|a, b| b.1.cmp(a.1));
-            let names: Vec<String> = names.iter().take(3).map(|(name, bytes)| format!("{name} {}", *bytes >> 20)).collect();
-            format!("{} KiB x{count}: {} of {} MiB used ({})", size >> 10, used >> 20, capacity >> 20, names.join(", "))
-        }).collect::<Vec<_>>().join("; ")
-    }
-
-    pub fn memory_report(&self) -> (u64, u64, usize) {
-        let report = self.allocator.generate_report();
-        (report.total_allocated_bytes, report.total_capacity_bytes, report.blocks.len())
-    }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_semaphore(self.timeline, callbacks());
+            self.device.destroy_semaphore(self.timeline, None);
             std::mem::ManuallyDrop::drop(&mut self.allocator);
-            self.device.destroy_device(callbacks());
-            self.instance.destroy_instance(callbacks());
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
         }
     }
 }
@@ -319,7 +223,6 @@ pub(crate) fn format_info(format: vk::Format) -> Option<FormatInfo> {
 /// A D3D (DXGI) format as a native texture format. `bind` decides typeless depth formats.
 pub(crate) fn texture_format(dxgi: u32, bind: u32) -> Option<vk::Format> {
     use vk::Format as F;
-    if LEGACY_FORMATS.load(std::sync::atomic::Ordering::Relaxed) && matches!(dxgi, 11 | 35) { return Some(if dxgi == 11 { F::R16G16B16A16_SFLOAT } else { F::R16G16_SFLOAT }); }
     let depth = bind & BIND_DEPTH_STENCIL != 0;
     Some(match dxgi {
         1 | 2 => F::R32G32B32A32_SFLOAT, 3 => F::R32G32B32A32_UINT, 4 => F::R32G32B32A32_SINT,
@@ -501,13 +404,13 @@ pub(crate) fn create_sampler(gpu: &Gpu, words: &[u32]) -> Result<vk::Sampler, St
         .mag_filter(linear(1 << 2)).min_filter(linear(1 << 4))
         .mipmap_mode(if filter & 1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
         .address_mode_u(address(word(1))?).address_mode_v(address(word(2))?).address_mode_w(address(word(3))?)
-        .mip_lod_bias(if gpu.legacy { 0.0 } else { bias.clamp(-limit, limit) })
+        .mip_lod_bias(bias.clamp(-limit, limit))
         .anisotropy_enable(anisotropic).max_anisotropy(if anisotropic { (word(5).clamp(1, 16) as f32).min(gpu.props.limits.max_sampler_anisotropy) } else { 1.0 })
         .compare_enable(compare).compare_op(if compare { compare_op(word(6))? } else { vk::CompareOp::ALWAYS })
         .min_lod(lod_min.max(0.0)).max_lod(lod_max).border_color(border);
     if anisotropic { info = info.mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).mipmap_mode(vk::SamplerMipmapMode::LINEAR); }
     if border == vk::BorderColor::FLOAT_CUSTOM_EXT { info = info.push_next(&mut custom); }
-    unsafe { gpu.device.create_sampler(&info, callbacks()) }.map_err(|error| format!("vkCreateSampler: {error}"))
+    unsafe { gpu.device.create_sampler(&info, None) }.map_err(|error| format!("vkCreateSampler: {error}"))
 }
 
 /// Set and binding of a WGSL resource: VS resources in set 0, PS in set 1, CS in set 0; a packed
@@ -589,7 +492,7 @@ impl LayoutCache {
         if let Some(layout) = self.sets.get(&bindings) { return Ok(*layout); }
         let native: Vec<vk::DescriptorSetLayoutBinding> = bindings.iter().map(|(binding, kind, stages)| vk::DescriptorSetLayoutBinding::default()
             .binding(*binding).descriptor_type(*kind).descriptor_count(1).stage_flags(*stages)).collect();
-        let layout = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&native), callbacks()) }
+        let layout = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&native), None) }
             .map_err(|error| format!("vkCreateDescriptorSetLayout: {error}"))?;
         self.sets.insert(bindings, layout);
         Ok(layout)
@@ -597,7 +500,7 @@ impl LayoutCache {
 
     pub fn pipeline_layout(&mut self, device: &ash::Device, sets: [vk::DescriptorSetLayout; 3]) -> Result<vk::PipelineLayout, String> {
         if let Some(layout) = self.pipelines.get(&sets) { return Ok(*layout); }
-        let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), callbacks()) }
+        let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None) }
             .map_err(|error| format!("vkCreatePipelineLayout: {error}"))?;
         self.pipelines.insert(sets, layout);
         Ok(layout)

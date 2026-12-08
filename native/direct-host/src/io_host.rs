@@ -20,10 +20,6 @@ impl Heap {
         if end>self.0.len() || index%align!=0 {return Err(PlatformError::InvalidIoTable("guest memory range or alignment".into()));}
         Ok(index)
     }
-    pub fn read_bytes(&self, offset:u64, out:&mut [u8])->Result<(),PlatformError> {
-        let index=self.checked(offset,out.len(),1)?;
-        self.0.read(index,out).map_err(|error|PlatformError::Io(error.to_string()))
-    }
     fn memory_error(&self,error:impl std::fmt::Display)->PlatformError {PlatformError::Io(error.to_string())}
 }
 

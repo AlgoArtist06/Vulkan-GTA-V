@@ -35,12 +35,6 @@ impl ShaderSourceStore {
         Self { dir, index: None, packs: HashMap::new() }
     }
 
-    /// DXVK's SPIR-V for a shader (`dxvk/<hash>.spv` beside the WGSL), if shipped.
-    pub fn dxvk(&self, hash: &str) -> Option<Vec<u32>> {
-        let bytes = std::fs::read(self.dir.join("dxvk").join(format!("{hash}.spv"))).ok()?;
-        (bytes.len() % 4 == 0).then(|| bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-    }
-
     pub fn load(&mut self, hash: &str) -> Result<ShaderAsset, String> {
         self.load_index()?;
         let record = self.index.as_ref().and_then(|index| index.get(hash)).cloned();

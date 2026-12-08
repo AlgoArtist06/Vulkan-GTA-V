@@ -10,14 +10,9 @@
 #include "native_host.h"
 #include "movie_compat.h"
 #include "native_wait.h"
-#include "../dxvk-bridge/bridge.h"
 
 #include <errno.h>
-#ifdef __ANDROID__
-#include <sys/system_properties.h>
-#else
-#define PROP_VALUE_MAX 92
-static int __system_property_get(const char *name, char *value) { (void)name; value[0] = 0; return 0; }
+#ifndef __ANDROID__
 #define ANDROID_LOG_INFO 4
 #define ANDROID_LOG_ERROR 6
 #define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
@@ -98,24 +93,10 @@ extern size_t gta_native_gpu_last_error(const GtaNativeGpu *, char *, size_t);
 extern int gta_native_gpu_check(GtaNativeGpu *);
 extern void gta_native_gpu_progress(GtaNativeGpu *, uint32_t *, bool *);
 
-/* DXVK backend (debug.gta5.dxvk=1): libgta5_dxvk.so runs the wasm_gpu protocol on DXVK's D3D11.
- * The patched wasm_gpu::Emit and EmitData (game_35.c, patch_dxvk_emit.py) call this hook once set. */
+/* The engine objects (game_35.c) send GPU commands through this hook when it is set. The release build has
+ * no other GPU backend, so it stays NULL. */
 typedef void (*gta_dxvk_emit_fn)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t);
 gta_dxvk_emit_fn gta_dxvk_emit_hook;
-
-static struct {
-  GtaDxvk *bridge;
-  GtaDxvkEmit emit;
-  GtaDxvkSurface surface;
-  GtaDxvkCheck check;
-  GtaDxvkLastError last_error;
-  GtaDxvkProgress progress;
-  GtaDxvkDestroy destroy;
-} gta_dxvk;
-
-static void gta_dxvk_emit_command(uint32_t op, uint64_t words, uint32_t count, uint64_t data, uint64_t size) {
-  gta_dxvk.emit(gta_dxvk.bridge, op, words, count, data, size);
-}
 
 /* These two functions are generated in game_0.c but intentionally omitted
  * from game.h by wasm2c. */
@@ -126,28 +107,18 @@ extern void wasm2c_gta5__native_free(w2c_gta5__native *);
 
 _Thread_local GtaNativeJumpFrame *gta_native_current_jump = NULL;
 /* DedicatedVideoMemory the engine's null D3D adapter reports (patch_video_memory.py);
- * the engine sizes texture streaming to it. `setprop debug.gta5.vram_mb <MiB>`. */
+ * the engine sizes texture streaming to it. */
 uint64_t gta_native_video_memory_bytes = 4096ull << 20;
 /* The engine's texture streaming cache (patch_streaming_budget.py). It is shared RAM on the
  * phone: 1536 MiB lets the five-pass benchmark finish without a low-memory kill and shows the
- * same texture detail as 3072. `setprop debug.gta5.stream_mb <MiB>`. */
+ * same texture detail as 3072. */
 uint64_t gta_native_streaming_memory_bytes = 1536ull << 20;
-/* Set before engine workers start; only references already queued for Release drain. */
+/* Read by the engine objects; 0: resources are released on the engine's normal schedule. */
 uint32_t gta_native_eager_resource_release = 0;
 
-typedef uint64_t (*GtaResidencyBudget)(uint64_t);
-static GtaResidencyBudget gta_native_residency_budget;
-static pthread_once_t gta_native_residency_once = PTHREAD_ONCE_INIT;
-static void gta_native_find_residency(void) {
-  gta_native_residency_budget = (GtaResidencyBudget)dlsym(RTLD_DEFAULT, "gta_arch2_residency_budget");
-}
-
-/* Generated engine reads call here; the renderer owns the optional coordinator's lifetime. */
+/* Generated engine reads call here. */
 uint64_t gta_native_streaming_budget(void) {
-  uint64_t configured = __atomic_load_n(&gta_native_streaming_memory_bytes, __ATOMIC_RELAXED);
-  (void)pthread_once(&gta_native_residency_once, gta_native_find_residency);
-  uint64_t shared = gta_native_residency_budget != NULL ? gta_native_residency_budget(configured) : 0;
-  return shared != 0 ? shared : configured;
+  return __atomic_load_n(&gta_native_streaming_memory_bytes, __ATOMIC_RELAXED);
 }
 
 /* Get normally skips UpdateTotalAvailableMemory after its first nonzero result.
@@ -159,76 +130,6 @@ uint32_t gta_native_streaming_budget_changed(void) {
   return __atomic_exchange_n(&last_seen, desired, __ATOMIC_RELAXED) != desired;
 }
 
-/* Memory governor (architecture stage 4, `debug.gta5.mem_governor=1`): the patched engine cache
- * refreshes its cached streaming budget when the native policy changes, so lowering it
- * while Android runs short of memory makes the engine release GPU textures before the low-memory killer
- * acts, and raising it again restores detail once memory recovers. Signals: memory pressure (PSI some
- * avg10, which reached 30-50% before today's kills) and MemAvailable. */
-static bool gta_native_read_memory(long *available_mb, double *pressure) {
-  char line[256];
-  bool found = false;
-  FILE *meminfo = fopen("/proc/meminfo", "r");
-  if (meminfo != NULL) {
-    while (fgets(line, sizeof(line), meminfo) != NULL) {
-      long kb;
-      if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) { *available_mb = kb / 1024; found = true; break; }
-    }
-    fclose(meminfo);
-  }
-  FILE *psi = fopen("/proc/pressure/memory", "r");
-  if (psi != NULL) {
-    if (fgets(line, sizeof(line), psi) == NULL || sscanf(line, "some avg10=%lf", pressure) != 1) *pressure = 0.0;
-    fclose(psi);
-  }
-  return found;
-}
-
-/* PGO training builds (build_engine.py --pgo generate) link the LLVM profile runtime. The app is killed rather
- * than exiting, so a thread writes the engine's counters to files/engine.profraw every 20 s. Normal builds lack
- * the runtime: these weak symbols are then null and no thread starts. */
-extern int __llvm_profile_write_file(void) __attribute__((weak));
-extern void __llvm_profile_set_filename(const char *name) __attribute__((weak));
-
-static void *gta_native_profile_writer(void *opaque) {
-  (void)opaque;
-  for (;;) {
-    sleep(20);
-    (void)__llvm_profile_write_file();
-  }
-  return NULL;
-}
-
-static void *gta_native_memory_governor(void *opaque) {
-  (void)opaque;
-  (void)pthread_setname_np(pthread_self(), "gta-mem-governor");
-  const uint64_t ceiling = __atomic_load_n(&gta_native_streaming_memory_bytes, __ATOMIC_RELAXED), floor_bytes = 768ull << 20;
-  const uint64_t step_down = 256ull << 20, step_up = 128ull << 20;
-  uint64_t budget = ceiling;
-  int calm_seconds = 0, since_change = 0;
-  for (;;) {
-    sleep(1);
-    long available = 0;
-    double pressure = 0.0;
-    if (!gta_native_read_memory(&available, &pressure)) continue;
-    since_change++;
-    bool short_of_memory = pressure > 20.0 || available < 500;
-    calm_seconds = (pressure < 8.0 && available > 1000) ? calm_seconds + 1 : 0;
-    uint64_t next = budget;
-    if (short_of_memory && since_change >= 2 && budget > floor_bytes)
-      next = budget - step_down < floor_bytes ? floor_bytes : budget - step_down;
-    else if (calm_seconds >= 15 && budget < ceiling)
-      next = budget + step_up > ceiling ? ceiling : budget + step_up;
-    if (next != budget) {
-      budget = next;
-      since_change = 0;
-      calm_seconds = 0;
-      __atomic_store_n(&gta_native_streaming_memory_bytes, budget, __ATOMIC_RELAXED);
-      __android_log_print(ANDROID_LOG_INFO, "GtaDirectHost", "memory governor: streaming budget %llu MiB (available %ld MiB, pressure %.1f%%)",
-                          (unsigned long long)(budget >> 20), available, pressure);
-    }
-  }
-  return NULL;
-}
 static _Thread_local GtaNativeThread *gta_native_current_thread = NULL;
 static pthread_once_t gta_native_runtime_once = PTHREAD_ONCE_INIT;
 
@@ -1089,40 +990,6 @@ static int gta_native_cleanup_request(GtaNativeThread *thread,
   return 0;
 }
 
-static bool gta_dxvk_wanted(void) {
-  char value[PROP_VALUE_MAX];
-  return __system_property_get("debug.gta5.dxvk", value) > 0 && strcmp(value, "1") == 0;
-}
-
-/* Called with the session mutex held, from wasm_gpu::Init on the engine thread that emits first. */
-static int gta_dxvk_start(GtaNativeSession *session) {
-  /* DXVK reads DXVK_HUD while its libraries load, so it is set before dlopen (debug.gta5.dxvk_hud). */
-  char hud[PROP_VALUE_MAX];
-  if (__system_property_get("debug.gta5.dxvk_hud", hud) > 0 && hud[0] && strcmp(hud, "0") != 0) setenv("DXVK_HUD", hud, 1);
-  void *library = dlopen("libgta5_dxvk.so", RTLD_NOW | RTLD_LOCAL);
-  if (library == NULL) {
-    __android_log_print(ANDROID_LOG_ERROR, "GtaDirectHost", "dlopen libgta5_dxvk.so: %s", dlerror());
-    return -1;
-  }
-  GtaDxvkCreate create = (GtaDxvkCreate)dlsym(library, "gta_dxvk_create");
-  gta_dxvk.emit = (GtaDxvkEmit)dlsym(library, "gta_dxvk_emit");
-  gta_dxvk.surface = (GtaDxvkSurface)dlsym(library, "gta_dxvk_surface");
-  gta_dxvk.check = (GtaDxvkCheck)dlsym(library, "gta_dxvk_check");
-  gta_dxvk.last_error = (GtaDxvkLastError)dlsym(library, "gta_dxvk_last_error");
-  gta_dxvk.progress = (GtaDxvkProgress)dlsym(library, "gta_dxvk_progress");
-  gta_dxvk.destroy = (GtaDxvkDestroy)dlsym(library, "gta_dxvk_destroy");
-  if (!create || !gta_dxvk.emit || !gta_dxvk.surface || !gta_dxvk.check || !gta_dxvk.last_error ||
-      !gta_dxvk.progress || !gta_dxvk.destroy) return -1;
-  GtaDxvkHost host = {gta_native_memory_base(&session->memory), (const size_t *)&session->memory.size,
-                      gta_native_notify, session->assets_root};
-  gta_dxvk.bridge = create(&host);
-  if (gta_dxvk.bridge == NULL) return -1;
-  if (session->window != NULL && !session->suspended &&
-      gta_dxvk.surface(gta_dxvk.bridge, 1u, session->window, session->width, session->height) != 0) return -1;
-  __atomic_store_n(&gta_dxvk_emit_hook, gta_dxvk_emit_command, __ATOMIC_RELEASE);
-  return 0;
-}
-
 static uint64_t gta_native_dispatch_root(GtaNativeThread *thread,
                                          const char *name,
                                          const uint64_t *args, size_t argc) {
@@ -1261,16 +1128,6 @@ static uint64_t gta_native_dispatch_root(GtaNativeThread *thread,
   if (strcmp(name, "env.wgpu_start_worker") == 0) {
     if (argc < 3u) gta_native_fail(thread, "wgpu_start_worker needs three arguments");
     (void)pthread_mutex_lock(&session->mutex);
-    if (gta_dxvk.bridge != NULL) {
-      (void)pthread_mutex_unlock(&session->mutex);
-      gta_native_fail(thread, "GPU worker already started");
-    }
-    if (gta_dxvk_wanted()) {
-      int started = gta_dxvk_start(session);
-      (void)pthread_mutex_unlock(&session->mutex);
-      if (started != 0) gta_native_fail(thread, "DXVK backend failed to start");
-      return 0;
-    }
     if (session->gpu != NULL) {
       (void)pthread_mutex_unlock(&session->mutex);
       gta_native_fail(thread, "GPU worker already started");
@@ -1521,29 +1378,14 @@ static void gta_native_thread_run(GtaNativeThread *thread) {
    * /game is the native immutable asset mount; -wgpu selects the command
    * stream served by our Vulkan backend. No browser executes these flags.
    * The launcher's log levels and script core follow. -frameLimit is the
-   * game's own limiter in vertical syncs: 2 is 30 fps, 0 turns it off.
-   * `setprop debug.gta5.frame_limit <syncs>`. */
-  const char *arguments[24] = {
+   * game's own limiter in vertical syncs: 2 is 30 fps, 0 turns it off. */
+  const char *arguments[] = {
       "gta5-native", "-rootdir=/game/", "-wgpu", "-nodisplaycalibration",
       "-noSocialClub", "-pc:nosocialclub", "-nonetwork", "-output",
       "-Script_all=warning", "-replay_all=warning", "-fastscriptcore",
       "-frameLimit=0"
   };
-  static char frame_limit[PROP_VALUE_MAX + 16];
-  char syncs[PROP_VALUE_MAX];
-  if (__system_property_get("debug.gta5.frame_limit", syncs) > 0 && atoi(syncs) >= 0) {
-    (void)snprintf(frame_limit, sizeof(frame_limit), "-frameLimit=%d", atoi(syncs));
-    arguments[11] = frame_limit;
-  }
-  uint32_t argc = 12u;
-  /* `adb shell setprop debug.gta5.args "-wasmtestdrive"`: extra engine flags
-   * (the engine's scripted walk/drive/flight tests) without a rebuild. */
-  static char extra[PROP_VALUE_MAX];
-  if (__system_property_get("debug.gta5.args", extra) > 0) {
-    char *cursor = NULL;
-    for (char *token = strtok_r(extra, " ", &cursor); token != NULL && argc < 24u; token = strtok_r(NULL, " ", &cursor))
-      arguments[argc++] = token;
-  }
+  uint32_t argc = (uint32_t)(sizeof(arguments) / sizeof(arguments[0]));
   uint64_t pointer_count = (uint64_t)argc + 1u;
   uint64_t argv_bytes;
   if (__builtin_mul_overflow(pointer_count, (uint64_t)sizeof(uint64_t),
@@ -1776,28 +1618,7 @@ int gta_native_session_boot(GtaNativeSession *session) {
   session->main_thread = main_thread;
   session->active_threads = 1u;
   session->state = GTA_NATIVE_SESSION_BOOTING;
-  /* Before any engine or governor thread starts, so every reader sees the configured values. */
-  char vram[PROP_VALUE_MAX];
-  gta_native_eager_resource_release =
-      (__system_property_get("debug.gta5.eager_release", vram) > 0 && strcmp(vram, "1") == 0);
-  if (__system_property_get("debug.gta5.vram_mb", vram) > 0 && atoll(vram) >= 256)
-    gta_native_video_memory_bytes = (uint64_t)atoll(vram) << 20;
-  if (__system_property_get("debug.gta5.stream_mb", vram) > 0 && atoll(vram) >= 256)
-    gta_native_streaming_memory_bytes = (uint64_t)atoll(vram) << 20;
-  if (__llvm_profile_write_file && __llvm_profile_set_filename) {
-    static char profile_path[4096];
-    snprintf(profile_path, sizeof profile_path, "%s/../engine.profraw", session->save_root);
-    __llvm_profile_set_filename(profile_path);
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, gta_native_profile_writer, NULL) == 0) (void)pthread_detach(thread);
-  }
   int error = gta_native_spawn(&main_thread->native, main_thread);
-  char governor[PROP_VALUE_MAX], residency[PROP_VALUE_MAX];
-  bool coordinated = __system_property_get("debug.gta5.residency", residency) > 0 && strcmp(residency, "1") == 0;
-  if (error == 0 && !coordinated && __system_property_get("debug.gta5.mem_governor", governor) > 0 && strcmp(governor, "1") == 0) {
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, gta_native_memory_governor, NULL) == 0) (void)pthread_detach(thread);
-  }
   if (error != 0) {
     session->threads[0] = NULL;
     session->main_thread = NULL;
@@ -1926,15 +1747,11 @@ GtaNativeSessionState gta_native_session_status(const GtaNativeSession *session,
   if (session == NULL) return GTA_NATIVE_SESSION_FAILED;
   GtaNativeSession *mutable_session = (GtaNativeSession *)(uintptr_t)session;
   (void)pthread_mutex_lock(&mutable_session->mutex);
-  bool gpu_failed = mutable_session->gpu != NULL ? gta_native_gpu_check(mutable_session->gpu) != 0
-                    : gta_dxvk.bridge != NULL && gta_dxvk.check(gta_dxvk.bridge) != 0;
+  bool gpu_failed = mutable_session->gpu != NULL && gta_native_gpu_check(mutable_session->gpu) != 0;
   if (gpu_failed && mutable_session->state != GTA_NATIVE_SESSION_FAILED) {
     char gpu_error[GTA_NATIVE_MAX_ERROR];
     gpu_error[0] = '\0';
-    if (mutable_session->gpu != NULL)
-      (void)gta_native_gpu_last_error(mutable_session->gpu, gpu_error, sizeof(gpu_error));
-    else
-      (void)gta_dxvk.last_error(gta_dxvk.bridge, gpu_error, sizeof(gpu_error));
+    (void)gta_native_gpu_last_error(mutable_session->gpu, gpu_error, sizeof(gpu_error));
     gta_native_set_error_locked(
         mutable_session,
         gpu_error[0] == '\0' ? "native GPU worker failed" : gpu_error);
@@ -1961,11 +1778,6 @@ void gta_native_session_destroy(GtaNativeSession *session) {
   if (session->gpu != NULL) {
     (void)gta_native_gpu_stop(session->gpu);
     session->gpu = NULL;
-  }
-  if (gta_dxvk.bridge != NULL) {
-    __atomic_store_n(&gta_dxvk_emit_hook, NULL, __ATOMIC_RELEASE);
-    gta_dxvk.destroy(gta_dxvk.bridge);
-    gta_dxvk.bridge = NULL;
   }
   if (session->services != NULL) {
     gta_native_services_destroy(session->services);
@@ -2001,14 +1813,10 @@ int gta_native_session_surface(GtaNativeSession *session, void *window,
   if (width && height) { session->width = width; session->height = height; }
   int result = 0;
   if (width && height) {
-    /* The engine renders at `debug.gta5.scale_pct` percent of the window; the compositor scales the
-     * smaller back buffer up to the window. The default is 100, the user's choice on 2026-11-17 (up from
-     * 75, chosen on 2026-10-17; 50 had cut GPU work per frame from 18.0 to 9.4 Mcycles and graphics
-     * memory by about 300 MB on High). */
-    enum { GTA_DEFAULT_SCALE_PCT = 100 };
-    char scale[PROP_VALUE_MAX];
-    long percent = __system_property_get("debug.gta5.scale_pct", scale) > 0 ? atol(scale) : GTA_DEFAULT_SCALE_PCT;
-    if (percent < 25 || percent > 100) percent = GTA_DEFAULT_SCALE_PCT;
+    /* The engine renders at 75% of the window; the compositor scales the smaller back buffer up to the
+     * window. 75% is the release choice for 1.0.1: it keeps lower-end GPUs playable (50% had cut GPU work
+     * per frame from 18.0 to 9.4 Mcycles and graphics memory by about 300 MB on High). */
+    const uint64_t percent = 75u;
     uint32_t render_width = (uint32_t)((uint64_t)width * (uint64_t)percent / 100u) & ~1u;
     uint32_t render_height = (uint32_t)((uint64_t)height * (uint64_t)percent / 100u) & ~1u;
     result = gta_native_services_viewport(session->services, render_width ? render_width : width, render_height ? render_height : height);
@@ -2016,8 +1824,6 @@ int gta_native_session_surface(GtaNativeSession *session, void *window,
   if (!result && session->gpu && (session->window || operation == 1 || operation == 4))
     result = gta_native_gpu_surface(session->gpu, (uint32_t)operation,
                                    window, session->width, session->height);
-  else if (!result && gta_dxvk.bridge && (session->window || operation == 1 || operation == 4))
-    result = gta_dxvk.surface(gta_dxvk.bridge, (uint32_t)operation, window, session->width, session->height);
   if (!result && (operation == 1 || operation == 4)) {
 #ifdef __ANDROID__
     ANativeWindow_acquire(window);
@@ -2119,7 +1925,6 @@ size_t gta_native_session_loading(GtaNativeSession *session, char *lines,
   *menu = false;
   (void)pthread_mutex_lock(&session->mutex);
   if (session->gpu) gta_native_gpu_progress(session->gpu, presents, world);
-  else if (gta_dxvk.bridge) gta_dxvk.progress(gta_dxvk.bridge, presents, world);
   (void)pthread_mutex_unlock(&session->mutex);
   for (size_t i = 0; i < sizeof(gta_native_pause_menu_flags) / sizeof(gta_native_pause_menu_flags[0]); ++i) {
     uint64_t address = gta_native_pause_menu_flags[i];

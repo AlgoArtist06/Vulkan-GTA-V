@@ -10,9 +10,6 @@ pub(crate) struct BackingSpace {
 }
 
 impl BackingSpace {
-    pub(crate) fn high_water(&self) -> u64 { self.end }
-    pub(crate) fn reusable_bytes(&self) -> u64 { self.free.iter().map(|range| range.end - range.start).sum() }
-
     pub(crate) fn can_allocate(&self, size: u64, limit: u64) -> bool {
         // The renderer scans many textures against one fixed cap. Keep that check constant-time.
         let reusable = if self.end <= limit { self.largest_free >= size } else {

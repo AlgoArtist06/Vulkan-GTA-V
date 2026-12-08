@@ -13,11 +13,6 @@ pub struct AudioReport {
     /// `true` while the worker is negotiating and starting the AAudio stream.
     /// Stream startup can take several seconds on a cold Android audio path.
     pub initializing:bool,
-    pub frames_written:u64,
-    pub underrun_bursts:u64,
-    pub xruns:i32,
-    /// Streams reopened after AAudio dropped one (route change, device taken).
-    pub reconnects:u32,
     pub failure:Option<String>,
 }
 
@@ -38,7 +33,6 @@ unsafe extern "C" {
     fn AAudioStream_getChannelCount(stream:*mut std::ffi::c_void)->i32;
     fn AAudioStream_getFormat(stream:*mut std::ffi::c_void)->i32;
     fn AAudioStream_getFramesPerBurst(stream:*mut std::ffi::c_void)->i32;
-    fn AAudioStream_getXRunCount(stream:*mut std::ffi::c_void)->i32;
     fn AAudioStream_requestStart(stream:*mut std::ffi::c_void)->i32;
     fn AAudioStream_requestStop(stream:*mut std::ffi::c_void)->i32;
     fn AAudioStream_write(stream:*mut std::ffi::c_void,buffer:*const std::ffi::c_void,frames:i32,timeout_ns:i64)->i32;
@@ -92,7 +86,7 @@ impl AudioWorker {
                 // the exclusive device is taken: reopen it; meanwhile the ring keeps draining in real time.
                 let mut stream:Option<Stream>=None;
                 let mut retry_at=Instant::now();
-                let (mut burst,mut played,mut underruns,mut reconnects,mut opened_once)=(256usize,0u64,0u64,0u32,false);
+                let mut burst=256usize;
                 let mut samples=vec![0f32;burst*2];
                 while !s.load(Ordering::Acquire) {
                     if stream.is_none() && Instant::now()>=retry_at {
@@ -100,11 +94,9 @@ impl AudioWorker {
                             Ok(opened)=>{
                                 burst=unsafe{AAudioStream_getFramesPerBurst(opened.0)}.clamp(64,1024) as usize;
                                 samples.resize(burst*2,0.0);
-                                if opened_once {reconnects+=1;if gta5_native_renderer::logging() {crate::services::android_log_line(&format!("[audio] AAudio stream reopened ({reconnects})"),false);}}
-                                opened_once=true;
                                 stream=Some(opened);
                             }
-                            Err(error)=>{crate::services::android_log_line(&format!("[audio] {error:#}; retrying"),true);retry_at=Instant::now()+Duration::from_millis(500);}
+                            Err(error)=>{crate::services::log_error(&format!("[audio] {error:#}; retrying"));retry_at=Instant::now()+Duration::from_millis(500);}
                         }
                         r.lock().map_err(|_|anyhow!("Audio report poisoned"))?.initializing=false;
                     }
@@ -124,7 +116,7 @@ impl AudioWorker {
                     }
                     let written=unsafe{AAudioStream_write(open.0,samples.as_ptr().cast(),burst as i32,20_000_000)};
                     if written<0 {
-                        crate::services::android_log_line(&format!("[audio] AAudio output failed: {written}; reopening"),true);
+                        crate::services::log_error(&format!("[audio] AAudio output failed: {written}; reopening"));
                         stream=None;
                         retry_at=Instant::now();
                         continue;
@@ -135,10 +127,6 @@ impl AudioWorker {
                     let heartbeat=heap.load_i32(ring+12)?;heap.store_i32(ring+12,heartbeat.wrapping_add(1))?;
                     let peak=samples[..consumed*2].iter().fold(0f32,|n,v|n.max(v.abs()));
                     if peak>0.0 {let old=heap.load_i32(ring+16)?;heap.store_i32(ring+16,old.max((peak*1e6) as i32))?;}
-                    played+=written as u64;if consumed<written as usize {underruns+=1;}
-                    if played%48_000 < written as u64 {
-                        *r.lock().map_err(|_|anyhow!("Audio report poisoned"))?=AudioReport{initializing:false,frames_written:played,underrun_bursts:underruns,xruns:unsafe{AAudioStream_getXRunCount(open.0)},reconnects,failure:None};
-                    }
                 }
                 Ok(())
             })();
