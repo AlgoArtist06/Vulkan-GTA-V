@@ -102,6 +102,8 @@ fn type_of(module: &mut Module, scalar: Scalar, components: u8) -> naga::Handle<
 enum Source {
     /// The old member at this index, unchanged.
     Keep(u32),
+    /// The old result itself: a vertex shader that returns only the position, not a struct.
+    Whole,
     /// The old member at this index, bitcast to `kind` if set, then padded with `pad` zeros of
     /// `zero` type into a value of type `ty`.
     Convert { index: u32, kind: Option<ScalarKind>, pad: u8, zero: naga::Handle<Type>, ty: naga::Handle<Type> },
@@ -115,10 +117,12 @@ pub fn conform(module: &mut Module, inputs: &[Varying]) -> Result<bool, String> 
     let entry_index = module.entry_points.iter().position(|entry| entry.stage == ShaderStage::Vertex && entry.name == "main")
         .ok_or("vertex shader has no main entry point")?;
     let result = module.entry_points[entry_index].function.result.clone().ok_or("vertex main returns nothing")?;
-    // A bare `@location` result (no struct) is not produced by the translator; only structs are rewritten.
+    // Stencil and shadow vertex shaders return only `@builtin(position)`: it becomes the struct's first member.
+    let bare = !matches!(module.types[result.ty].inner, TypeInner::Struct { .. });
     let old_members = match &module.types[result.ty].inner {
         TypeInner::Struct { members, .. } => members.clone(),
-        _ => return Err("vertex main does not return an output struct".into()),
+        _ if matches!(result.binding, Some(Binding::BuiltIn(_))) => vec![StructMember { name: Some("position".into()), ty: result.ty, binding: result.binding.clone(), offset: 0 }],
+        _ => return Err("vertex main returns neither an output struct nor a builtin".into()),
     };
 
     let mut members: Vec<(StructMember, Source)> = Vec::new();
@@ -128,7 +132,7 @@ pub fn conform(module: &mut Module, inputs: &[Varying]) -> Result<bool, String> 
         let location = match member.binding { Some(Binding::Location { location, .. }) => Some(location), _ => None };
         let input = location.and_then(|location| inputs.iter().find(|input| input.location == location));
         let (Some(input), Some(output)) = (input, varying(module, member.ty, member.binding.as_ref())) else {
-            members.push((member.clone(), Source::Keep(index)));
+            members.push((member.clone(), if bare { Source::Whole } else { Source::Keep(index) }));
             continue;
         };
         let same_type = output.kind == input.kind && output.width == input.width;
@@ -232,6 +236,7 @@ fn compose(function: &mut naga::Function, value: naga::Handle<Expression>, struc
     for (source, zero) in sources.iter().zip(zeros) {
         components.push(match source {
             Source::Keep(index) => expressions.append(Expression::AccessIndex { base: value, index: *index }, Span::UNDEFINED),
+            Source::Whole => value,
             Source::Zero(_) => zero.expect("zero member"),
             Source::Convert { index, kind, pad, ty, .. } => {
                 let mut member = expressions.append(Expression::AccessIndex { base: value, index: *index }, Span::UNDEFINED);
@@ -298,6 +303,21 @@ fn main_inner(v: vec4<f32>) -> VsOut {
         assert_eq!(words[0], 0x07230203);
         // Conforming again changes nothing.
         assert!(!conform(&mut module, &inputs).unwrap());
+    }
+
+    #[test]
+    fn position_only_vertex_is_conformed() {
+        // Stencil and shadow vertex shaders return only the position, not an output struct.
+        let inputs = varyings(PIXEL, 1).unwrap();
+        let vertex = "@vertex fn main(@location(0) v: vec4<f32>) -> @builtin(position) vec4<f32> { if (v.x > 0.0) { return v; } return v.wzyx; }";
+        assert!(mismatch(&varyings(vertex, 0).unwrap(), &inputs).is_some());
+        let mut module = naga::front::wgsl::parse_str(vertex).unwrap();
+        assert!(conform(&mut module, &inputs).unwrap());
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert!(mismatch(&module_varyings(&module, 0), &inputs).is_none());
+        let pipeline = naga::back::spv::PipelineOptions { shader_stage: ShaderStage::Vertex, entry_point: "main".into() };
+        naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), Some(&pipeline)).unwrap();
     }
 
     #[test]
