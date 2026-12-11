@@ -2,6 +2,7 @@
 
 mod attachments;
 mod gpu;
+mod interface;
 mod mipmaps;
 mod movie;
 mod protocol;

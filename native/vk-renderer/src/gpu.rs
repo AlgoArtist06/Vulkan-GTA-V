@@ -428,8 +428,17 @@ pub(crate) fn pack_bindings(vs_packed: bool, ps_packed: bool) -> [Option<u32>; 2
 
 /// WGSL to SPIR-V with the same naga options wgpu used on this device, bindings moved to native sets.
 pub(crate) fn compile_spirv(source: &str, stage: u32, pack_binding: Option<u32>) -> Result<Vec<u32>, String> {
+    compile_conformed(source, stage, pack_binding, None)
+}
+
+/// `compile_spirv` for a vertex shader whose outputs are first conformed to a pixel shader's inputs
+/// (see `interface::conform`).
+pub(crate) fn compile_conformed(source: &str, stage: u32, pack_binding: Option<u32>, pixel_inputs: Option<&[crate::interface::Varying]>) -> Result<Vec<u32>, String> {
     use naga::back::spv;
     let mut module = naga::front::wgsl::parse_str(source).map_err(|error| error.emit_to_string(source))?;
+    if let Some(inputs) = pixel_inputs.filter(|_| stage == 0) {
+        crate::interface::conform(&mut module, inputs).map_err(|error| format!("interface: {error}"))?;
+    }
     for (_, variable) in module.global_variables.iter_mut() {
         if let Some(binding) = variable.binding.as_mut() {
             let is_pack = variable.space == naga::AddressSpace::Uniform && binding.binding == crate::shader::PACK_BINDING;

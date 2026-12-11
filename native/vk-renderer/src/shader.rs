@@ -221,6 +221,9 @@ pub struct ShaderReflection {
     pub uses_instance_index: bool,
     /// (sampler binding, texture binding) pairs of the shader's `textureSample*` calls.
     pub sampled_with: Vec<(u32, u32)>,
+    /// Vertex outputs or pixel inputs by location, to check that a pair links (`interface::mismatch`).
+    #[serde(default)]
+    pub varyings: Vec<crate::interface::Varying>,
 }
 
 pub fn reflect_wgsl(source: &str) -> Result<ShaderReflection, String> {

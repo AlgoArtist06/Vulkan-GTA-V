@@ -302,9 +302,13 @@ struct Compiled {
     constants: Option<(vk::Buffer, Allocation)>,
     pack: Option<Rc<[PackMember]>>,
     pack_size: u64,
-    /// Vertex modules rewritten to a pixel shader's interpolation qualifiers.
-    variants: HashMap<Vec<(u32, String)>, vk::ShaderModule>,
+    /// Vertex modules rewritten to a pixel shader's interpolation qualifiers and, where the two stages'
+    /// interfaces do not match, to its inputs (`interface::conform`).
+    variants: HashMap<VariantKey, vk::ShaderModule>,
 }
+
+/// A vertex variant: the pixel inputs' interpolation qualifiers, and the pixel inputs to conform to.
+type VariantKey = (Vec<(u32, String)>, Option<Vec<crate::interface::Varying>>);
 
 struct ShaderResource {
     stage: u32,
@@ -888,6 +892,8 @@ pub struct NativeRenderer {
     report: ProcessReport,
     world: WorldShown,
     pipelines: FastMap<PipelineKey, Rc<DrawPipeline>>,
+    /// Pipelines the driver refused to create; their draws are left out.
+    failed_pipelines: FastSet<PipelineKey>,
     next_pipeline_id: u64,
     compute_pipelines: FastMap<(u32, Vec<(u32, vk::Format)>), Rc<ComputePipeline>>,
     views: FastMap<(u32, ViewKey), vk::ImageView>,
@@ -995,7 +1001,7 @@ impl NativeRenderer {
             movie_source: None, movie_scope: MovieScope::default(), movie_pixels: Vec::new(), movie_upload: Vec::new(), movie_textures: Vec::new(),
             pipeline_cache_path, pipeline_cache, pipeline_cache_dirty: 0, pipeline_cache_saved: Instant::now(),
             layouts, empty_set, surface: None, report: ProcessReport::default(),
-            world: WorldShown::default(), pipelines: FastMap::default(), next_pipeline_id: 0,
+            world: WorldShown::default(), pipelines: FastMap::default(), failed_pipelines: FastSet::default(), next_pipeline_id: 0,
             compute_pipelines: FastMap::default(), views: FastMap::default(), render_passes: FastMap::default(), framebuffers: FastMap::default(), depth_proxies: FastMap::default(), proxy_pipeline: None, zero_images_by_kind: FastMap::default(), pending_zero_uses: Vec::new(), next_internal_id: MAX_RESOURCE_ID + 1,
             pending_clears: FastMap::default(), recording: None, slots, slot: 0,
             uniforms: Ring::new(vk::BufferUsageFlags::UNIFORM_BUFFER, UNIFORM_CHUNK), staging: Ring::new(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, STAGING_CHUNK),
@@ -1717,20 +1723,27 @@ impl NativeRenderer {
         Ok(())
     }
 
-    fn ensure_vertex_variant(&mut self, vs_id: u32, inputs: &[(u32, String)]) -> Result<vk::ShaderModule, RendererError> {
+    fn ensure_vertex_variant(&mut self, vs_id: u32, inputs: &[(u32, String)], conform: Option<&[crate::interface::Varying]>) -> Result<vk::ShaderModule, RendererError> {
+        let key: VariantKey = (inputs.to_vec(), conform.map(<[_]>::to_vec));
         let source = match self.resources.get(&vs_id) {
             Some(Resource::Shader(ShaderResource { compiled: Some(compiled), .. })) => {
-                if let Some(module) = compiled.variants.get(inputs) { return Ok(*module); }
+                if let Some(module) = compiled.variants.get(&key) { return Ok(*module); }
                 compiled.source.clone().ok_or_else(|| self.command_error(Opcode::Draw, "vertex shader source was not kept"))?
             }
             _ => return Err(self.command_error(Opcode::Draw, "vertex shader is not compiled")),
         };
         let has_pack = matches!(self.resources.get(&vs_id), Some(Resource::Shader(ShaderResource { compiled: Some(compiled), .. })) if compiled.pack.is_some());
-        let source = crate::shader::vertex_for_fragment_inputs(&source, inputs).map_err(|error| self.command_error(Opcode::Draw, format!("vertex shader {vs_id}: {error}")))?;
-        let spirv = self.shader_cache.compile(&source, 0, has_pack.then(|| pack_binding(0))).map_err(|error| self.command_error(Opcode::Draw, format!("vertex variant {vs_id}: {error}")))?;
+        let source = if inputs.is_empty() { source } else {
+            crate::shader::vertex_for_fragment_inputs(&source, inputs).map_err(|error| self.command_error(Opcode::Draw, format!("vertex shader {vs_id}: {error}")))?
+        };
+        let packing = has_pack.then(|| pack_binding(0));
+        let spirv = match conform {
+            Some(pixel_inputs) => self.shader_cache.compile_conformed(&source, packing, pixel_inputs),
+            None => self.shader_cache.compile(&source, 0, packing),
+        }.map_err(|error| self.command_error(Opcode::Draw, format!("vertex variant {vs_id}: {error}")))?;
         let module = self.module(&spirv)?;
         if let Some(Resource::Shader(ShaderResource { compiled: Some(compiled), .. })) = self.resources.get_mut(&vs_id) {
-            compiled.variants.insert(inputs.to_vec(), module);
+            compiled.variants.insert(key, module);
         }
         Ok(module)
     }
@@ -2796,6 +2809,11 @@ impl NativeRenderer {
             blend: self.state.blend, depth_stencil: self.state.depth_stencil_state, raster: self.state.raster_state,
             colors: color_formats, color_count: color_count as u8, depth: depth.map_or(vk::Format::UNDEFINED, |d| d.0), samples: extent.samples, depth_flags,
         };
+        if self.failed_pipelines.contains(&key) {
+            // The driver refused this pipeline once: leave the draw out rather than stop the game.
+            self.draw_scratch = scratch;
+            return Ok(());
+        }
         let pipeline = match self.pipelines.get(&key) {
             Some(pipeline) => Rc::clone(pipeline),
             None => {
@@ -2809,8 +2827,24 @@ impl NativeRenderer {
                     .filter_map(|(binding, stage)| binding.map(|binding| (binding, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, stage))).collect();
                 let pack_set = if packs.is_empty() { self.empty_set } else { self.layouts.set_layout(&self.gpu.device, packs).map_err(RendererError::Vulkan)? };
                 let layout = self.layouts.pipeline_layout(&self.gpu.device, [vs_set, ps_set, pack_set]).map_err(RendererError::Vulkan)?;
-                let vs = if fragment_inputs.is_empty() { vs_module } else { self.ensure_vertex_variant(vs_id, &fragment_inputs)? };
-                let raw = self.create_draw_pipeline(&key, layout, vs, ps_info.as_ref().map(|info| info.1), &input.attributes, &steps)?;
+                // A pixel shader that reads what the vertex shader does not write breaks Vulkan's interface rules;
+                // some drivers (Adreno 840) then fail to link the pair. Conform the vertex outputs to it.
+                let conform = ps_info.as_ref().and_then(|info| crate::interface::mismatch(&vs_reflection.varyings, &info.0.varyings));
+                let vs = if fragment_inputs.is_empty() && conform.is_none() { vs_module } else { self.ensure_vertex_variant(vs_id, &fragment_inputs, conform.as_deref())? };
+                let raw = match self.create_draw_pipeline(&key, layout, vs, ps_info.as_ref().map(|info| info.1), &input.attributes, &steps)? {
+                    Ok(raw) => raw,
+                    Err(error) if skippable(error) => {
+                        eprintln!("GtaDirectHost: skipping draws with VS={vs_id} PS={ps_id}: vkCreateGraphicsPipelines: {error}{}",
+                            if conform.is_some() { " (vertex outputs were conformed to the pixel inputs)" } else { "" });
+                        self.failed_pipelines.insert(key);
+                        self.draw_scratch = scratch;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.draw_scratch = scratch;
+                        return Err(self.command_error(opcode, format!("vkCreateGraphicsPipelines VS={vs_id} PS={ps_id}: {error}")));
+                    }
+                };
                 self.next_pipeline_id += 1;
                 let pipeline = Rc::new(DrawPipeline { id: self.next_pipeline_id, raw, layout, sets: [vs_set, ps_set], pack_set, used: Cell::new(0) });
                 if self.pipelines.len() >= PIPELINE_CACHE {
@@ -3133,7 +3167,8 @@ impl NativeRenderer {
         Ok(framebuffer)
     }
 
-    fn create_draw_pipeline(&mut self, key: &PipelineKey, layout: vk::PipelineLayout, vs: vk::ShaderModule, ps: Option<vk::ShaderModule>, attributes: &[vk::VertexInputAttributeDescription], steps: &[Option<crate::vertex_step::InputStep>; 16]) -> Result<vk::Pipeline, RendererError> {
+    /// The pipeline, or the driver's error creating it (`Err` only for invalid state).
+    fn create_draw_pipeline(&mut self, key: &PipelineKey, layout: vk::PipelineLayout, vs: vk::ShaderModule, ps: Option<vk::ShaderModule>, attributes: &[vk::VertexInputAttributeDescription], steps: &[Option<crate::vertex_step::InputStep>; 16]) -> Result<Result<vk::Pipeline, vk::Result>, RendererError> {
         let opcode = Opcode::Draw;
         let state = |id: u32, kind: u32| -> Result<Option<Vec<u32>>, RendererError> {
             if id == 0 { return Ok(None); }
@@ -3216,9 +3251,8 @@ impl NativeRenderer {
         let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex_input).input_assembly_state(&assembly)
             .viewport_state(&viewport).rasterization_state(&rasterization).multisample_state(&multisample).depth_stencil_state(&depth_stencil)
             .color_blend_state(&color_blend).dynamic_state(&dynamic).layout(layout).render_pass(render_pass).subpass(0);
-        let pipelines = unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], None) }
-            .map_err(|(_, error)| self.command_error(opcode, format!("vkCreateGraphicsPipelines VS={} PS={}: {error}", key.vs, key.ps)))?;
-        Ok(pipelines[0])
+        Ok(unsafe { self.gpu.device.create_graphics_pipelines(self.pipeline_cache, &[info], None) }
+            .map(|pipelines| pipelines[0]).map_err(|(_, error)| error))
     }
 
     // ---- compute -------------------------------------------------------------------------------
@@ -3907,6 +3941,12 @@ impl NativeRenderer {
         }
     }
 
+}
+
+/// Driver errors that refuse one pipeline (a shader pair it cannot compile or link) rather than leave
+/// the device unusable: the draws that need it are skipped. Out of memory and device loss stay fatal.
+fn skippable(error: vk::Result) -> bool {
+    !matches!(error, vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_DEVICE_LOST)
 }
 
 fn depth_state_present(key: &PipelineKey) -> bool { key.depth != vk::Format::UNDEFINED }

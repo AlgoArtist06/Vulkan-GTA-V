@@ -1,6 +1,7 @@
 //! Optional CPU shader artifacts. Cache failures always fall back to the compiler.
 
-use crate::gpu::{compile_spirv, pack_binding};
+use crate::gpu::{compile_conformed, compile_spirv, pack_binding};
+use crate::interface::Varying;
 use crate::shader::{PackMember, ShaderReflection, localize_registers, pack_uniforms, reflect_wgsl};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -77,7 +78,8 @@ impl ShaderCache {
                 None => (source.to_owned(), None),
             };
             let source = localize_registers(&source);
-            let reflection = reflect_wgsl(&source)?;
+            let mut reflection = reflect_wgsl(&source)?;
+            reflection.varyings = crate::interface::varyings(&source, stage)?;
             let spirv = compile_spirv(&source, stage, pack.is_some().then(|| pack_binding(stage)))?;
             Ok(Artifact::Prepared(PreparedShader { source, reflection, pack, spirv }))
         })?;
@@ -90,6 +92,18 @@ impl ShaderCache {
     pub fn compile(&self, source: &str, stage: u32, packing: Option<u32>) -> Result<Vec<u32>, String> {
         let artifact = self.get_or_build(source, stage, packing, false, || {
             compile_spirv(source, stage, packing).map(Artifact::Spirv)
+        })?;
+        match artifact {
+            Artifact::Spirv(words) => Ok(words),
+            Artifact::Prepared(_) => unreachable!("SPIR-V artifact requested"),
+        }
+    }
+
+    /// A vertex shader conformed to a pixel shader's inputs. Cached under its source and those inputs.
+    pub fn compile_conformed(&self, source: &str, packing: Option<u32>, pixel_inputs: &[Varying]) -> Result<Vec<u32>, String> {
+        let key = format!("{source}\n// conformed to pixel inputs {pixel_inputs:?}\n");
+        let artifact = self.get_or_build(&key, 0, packing, false, || {
+            compile_conformed(source, 0, packing, Some(pixel_inputs)).map(Artifact::Spirv)
         })?;
         match artifact {
             Artifact::Spirv(words) => Ok(words),
@@ -134,7 +148,7 @@ fn compiler_revision() -> u64 {
     static REVISION: OnceLock<u64> = OnceLock::new();
     *REVISION.get_or_init(|| fingerprint(&[
         include_bytes!("../Cargo.toml"), include_bytes!("../Cargo.lock"), include_bytes!("gpu.rs"), include_bytes!("shader.rs"),
-        include_bytes!("shader_storage.rs"), include_bytes!("shader_constants.rs"), include_bytes!("shader_cache.rs"),
+        include_bytes!("shader_storage.rs"), include_bytes!("shader_constants.rs"), include_bytes!("shader_cache.rs"), include_bytes!("interface.rs"),
     ]))
 }
 
