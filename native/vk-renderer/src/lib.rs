@@ -1,6 +1,7 @@
 //! Browser-free native renderer: the engine's D3D11-style command ring recorded straight into Vulkan.
 
 mod attachments;
+mod clip_distance;
 mod gpu;
 mod interface;
 mod mipmaps;

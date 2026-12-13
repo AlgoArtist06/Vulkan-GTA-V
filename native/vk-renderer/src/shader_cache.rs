@@ -148,7 +148,7 @@ fn compiler_revision() -> u64 {
     static REVISION: OnceLock<u64> = OnceLock::new();
     *REVISION.get_or_init(|| fingerprint(&[
         include_bytes!("../Cargo.toml"), include_bytes!("../Cargo.lock"), include_bytes!("gpu.rs"), include_bytes!("shader.rs"),
-        include_bytes!("shader_storage.rs"), include_bytes!("shader_constants.rs"), include_bytes!("shader_cache.rs"), include_bytes!("interface.rs"),
+        include_bytes!("shader_storage.rs"), include_bytes!("shader_constants.rs"), include_bytes!("shader_cache.rs"), include_bytes!("interface.rs"), include_bytes!("clip_distance.rs"),
     ]))
 }
 

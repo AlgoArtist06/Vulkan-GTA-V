@@ -466,7 +466,8 @@ pub(crate) fn compile_conformed(source: &str, stage: u32, pack_binding: Option<u
     };
     let shader_stage = match stage { 0 => naga::ShaderStage::Vertex, 1 => naga::ShaderStage::Fragment, _ => naga::ShaderStage::Compute };
     let pipeline = spv::PipelineOptions { shader_stage, entry_point: "main".into() };
-    spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| format!("SPIR-V: {error}"))
+    let words = spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| format!("SPIR-V: {error}"))?;
+    Ok(if stage == 0 { crate::clip_distance::split_stores(&words) } else { words })
 }
 
 /// Pipeline and access stages a layout implies, for barriers into and out of it.
