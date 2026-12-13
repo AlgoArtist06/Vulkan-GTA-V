@@ -25,7 +25,7 @@ jobs:
       # The toolchain the release library is built with.
       RUSTUP_TOOLCHAIN: 1.97.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       # ash links libvulkan, which the host tests need.
       - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
@@ -50,8 +50,8 @@ jobs:
       run:
         working-directory: installer
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: installer/go.mod
           cache: false
@@ -68,12 +68,12 @@ jobs:
       run:
         working-directory: native/direct-android
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.10.2
       # Java and resources only: the engine library is not in this repository.
