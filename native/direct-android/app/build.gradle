@@ -2,9 +2,12 @@ plugins {
     id 'com.android.application'
 }
 
-// APFS staging avoids exFAT AppleDouble files entering Java/D8 class inputs.
-layout.buildDirectory.set(new File(System.getProperty('user.home'),
-        '.cache/gta5-release-1.0.1/app'))
+// native/build_apk.py passes these. APFS staging avoids exFAT AppleDouble files entering Java/D8 class inputs.
+def home = System.getProperty('user.home')
+def gtaBuildDir = findProperty('gtaBuildDir') ?: home + '/.cache/gta5-release-1.0.1/app'
+def gtaTitleAssets = findProperty('gtaTitleAssets') ?: home + '/.cache/gta5-native-direct-android/title-assets'
+def gtaJniLibs = findProperty('gtaJniLibs')
+layout.buildDirectory.set(new File(gtaBuildDir))
 
 android {
     namespace 'com.algoartist.gta5native'
@@ -24,7 +27,7 @@ android {
     // reinstall would delete the game data in Android/obb.
     signingConfigs {
         release {
-            storeFile file(System.getProperty('user.home') + '/.android/debug.keystore')
+            storeFile file(home + '/.android/debug.keystore')
             storePassword 'android'
             keyAlias 'androiddebugkey'
             keyPassword 'android'
@@ -43,10 +46,11 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    // Staged by stage_title.py (build_apk.py) from the web build's title/ files.
+    // native/build_apk.py stages the title art from the player's own game files and the linked libgta5_direct.so.
     sourceSets {
         main {
-            assets.srcDirs += [new File(System.getProperty('user.home'), '.cache/gta5-native-direct-android/title-assets')]
+            assets.srcDirs += [new File(gtaTitleAssets)]
+            if (gtaJniLibs) jniLibs.srcDirs += [new File(gtaJniLibs)]
         }
     }
 
