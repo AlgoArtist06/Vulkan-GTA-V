@@ -184,6 +184,11 @@ func runInstall(ctx context.Context, a adbCommands, serial, apk string, s assetS
 	}
 	emit("Installing GTA V without uninstalling the existing app or clearing saves.")
 	b, e = a.Run(ctx, "-s", serial, "install", "-r", apk)
+	if e != nil && strings.Contains(string(b), "INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+		return fmt.Errorf("Android refused the APK because it is signed with a different key than the installed app. " +
+			"To switch, uninstall the app first (adb uninstall com.algoartist.gta5native.dev). " +
+			"This deletes the game data and saves on the phone; run setup again to copy the data")
+	}
 	if e != nil {
 		return fmt.Errorf("APK update failed; the existing app and saves have not been removed: %w", e)
 	}

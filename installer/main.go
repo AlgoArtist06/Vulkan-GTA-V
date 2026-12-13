@@ -267,7 +267,7 @@ func (a *setupApp) artifact(ctx context.Context, art artifact, provided string) 
 			return "", e
 		}
 		if h != art.SHA256 {
-			return "", fmt.Errorf("selected %s does not match this release", art.Name)
+			a.log("The selected " + art.Name + " is not this release's file. Installing it as your own build.")
 		}
 		return p, nil
 	}
