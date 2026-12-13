@@ -114,8 +114,17 @@ See [INSTALL.md](INSTALL.md) for details and offline setup.
 ## Source
 
 This repository contains the Android app, the native C host, the Rust Vulkan renderer, the input and platform services, and the desktop installer.
-It does not contain game assets, the generated game-engine code, or the signing keys, so you cannot build a complete APK from this repository alone.
-Players should use the release APK through the installer.
+It does not contain game assets, game-engine code, or signing keys.
+
+You can build the complete APK yourself from this repository and your own copy of the game files.
+The build reads `game.wasm` and the title-screen art from your GTA5Webport.zip or extracted folder.
+It generates the engine C code from that `game.wasm` on your computer and checks every generated file against [`native/direct-c/engine-sources.sha256`](native/direct-c/engine-sources.sha256).
+The generated code and the APK stay on your computer.
+Do not commit or share them.
+The build runs on a macOS or Linux computer (Windows through WSL), not on the phone.
+[SETUP.md](SETUP.md) is a step-by-step guide from `game.wasm` to a running APK.
+
+Players who do not want to build can use the release APK through the installer.
 
 To build the installer, install [Go 1.23 or later](https://go.dev/) and run:
 
