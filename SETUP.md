@@ -72,6 +72,7 @@ rustup target add aarch64-linux-android
 ```
 
 The build also downloads three pinned source packages from GitHub: WABT 1.0.42 (for `wasm2c`), PicoSHA2, and SIMDe.
+It downloads the engine's CPU profile (78 MB) from the [engine-profile-1 release](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/engine-profile-1).
 Gradle and the Android Gradle plugin are downloaded on the first run.
 
 ## Part 3: Build the APK
@@ -93,10 +94,12 @@ Gradle and the Android Gradle plugin are downloaded on the first run.
    You can give the extracted folder instead of the ZIP.
    If `ANDROID_HOME` is set, you can leave out `--sdk`.
    Use `--jobs N` to run more compilers in parallel if you have more RAM.
+   Use `--no-pgo` to build without the engine's CPU profile; the game then runs slower.
+   Use `--pgo-profile PATH` to use an `engine.profdata` that you downloaded yourself.
    Use `--out PATH` to put the build folder somewhere other than `out/`.
 
 3. Wait for the line that starts with `Done.`
-   The script prints each of its 11 steps and how long each took.
+   The script prints each of its 12 steps and how long each took.
    If it stops, it prints one line that names the problem.
    Fix the problem and run the same command again.
    Finished steps are not repeated.
@@ -154,7 +157,7 @@ adb logcat -d > gta-log.txt
 
 ## Part 5: The build step by step
 
-`native/build_apk.py` runs these 11 steps in this order.
+`native/build_apk.py` runs these 12 steps in this order.
 The commands below do the same by hand.
 They use these shell variables:
 
@@ -260,7 +263,24 @@ git clone https://github.com/simd-everywhere/simde $OUT/tools/simde
 git -C $OUT/tools/simde checkout 71fd833d9666141edcd1d3c109a80e228303d8d7
 ```
 
-### Step 6: Compile the engine
+### Step 6: Fetch the engine profile
+
+The release APKs are built with profile-guided optimization (PGO).
+The profile, `engine.profdata`, records which engine code runs most often in benchmark runs on a Galaxy S24.
+It holds function hashes and counters, not game code.
+With it, the compiler lays out the hot code together and optimizes it for speed.
+On the Galaxy S24, the engine threads used 9 to 10% less CPU per frame in busy scenes, and frames slower than 50 ms dropped by 45%.
+
+```sh
+curl -L -o $OUT/tools/engine.profdata \
+  https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/engine-profile-1/engine.profdata
+shasum -a 256 $OUT/tools/engine.profdata   # must be e0a101cf...56cd923245
+```
+
+The profile matches the engine sources in `engine-sources.sha256`.
+Retrain it when the engine patches change a lot; a function whose code changed is compiled without its profile.
+
+### Step 7: Compile the engine
 
 Compile each of the 64 C files for ARMv8.2 Android.
 `game_0.c` holds all the engine data and takes the longest.
@@ -272,14 +292,16 @@ FLAGS="-std=c11 -O2 -march=armv8.2-a+rcpc -fPIC -fvisibility=hidden -fno-strict-
   -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1 -DWASM_RT_TRAP_HANDLER=gta_native_trap \
   -I$REPO/native/direct-c/generated-native-wait -I$REPO/native/direct-c/support/runtime \
   -I$REPO/native/direct-c/support"
+PGO="-fprofile-use=$OUT/tools/engine.profdata -Wno-profile-instr-out-of-date \
+  -Wno-profile-instr-unprofiled -Wno-backend-plugin"
 mkdir -p $OUT/engine
 for i in $(seq 0 63); do
-  sh native/direct-c/compile_with_large_stack.sh $CLANG $FLAGS -I$OUT/tools/simde \
+  sh native/direct-c/compile_with_large_stack.sh $CLANG $FLAGS $PGO -I$OUT/tools/simde \
     -c native/direct-c/generated-native-wait/game_$i.c -o $OUT/engine/game_$i.o
 done
 ```
 
-### Step 7: Compile the native C host
+### Step 8: Compile the native C host
 
 The C host starts the engine, runs its threads, and connects it to Android.
 
@@ -292,7 +314,7 @@ for s in native_host csm_compat debug_compat opus_resample imports android_jni m
 done
 ```
 
-### Step 8: Build the Rust host and the Vulkan renderer
+### Step 9: Build the Rust host and the Vulkan renderer
 
 ```sh
 CARGO_TARGET_DIR=$OUT/cargo \
@@ -305,13 +327,14 @@ cargo build --release --target aarch64-linux-android --manifest-path native/dire
 
 The result is `out/cargo/aarch64-linux-android/release/libgta5_native_direct_host.a`.
 
-### Step 9: Link libgta5_direct.so
+### Step 10: Link libgta5_direct.so
 
 Link the engine, the C host, and the Rust host into the one library that the app loads.
+`-z,keep-text-section-prefix` keeps the hot and cold engine code that PGO separated in their own sections.
 
 ```sh
 mkdir -p $OUT/jniLibs/arm64-v8a
-$CLANG -shared -Wl,--no-undefined -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
+$CLANG -shared -Wl,--no-undefined -Wl,-z,keep-text-section-prefix -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
   -Wl,-soname,libgta5_direct.so $OUT/engine/game_{0..63}.o $OUT/host/*.o \
   $OUT/cargo/aarch64-linux-android/release/libgta5_native_direct_host.a \
   -landroid -llog -laaudio -lmediandk -lvulkan -ldl -lm \
@@ -321,13 +344,13 @@ $NDK/llvm-readelf --dyn-syms --wide $OUT/jniLibs/arm64-v8a/libgta5_direct.so | g
 
 The last command must list the nine `NativeBridge` functions that the app calls: `create`, `boot`, `surface`, `status`, `error`, `input`, `stop`, `destroy`, and `loading`.
 
-### Step 10: Stage the title-screen art
+### Step 11: Stage the title-screen art
 
 Copy `title/art/*.webp`, `logo.png`, and `spinner.png` from `out/input/title/` to `out/title-assets/title/`.
 Android cannot load the WOFF font, so the script converts `chalet.woff` to `chalet.ttf`.
 The font tables stay the same; only the file container changes.
 
-### Step 11: Package and sign GTA-V.apk
+### Step 12: Package and sign GTA-V.apk
 
 ```sh
 ANDROID_HOME=$SDK sh native/direct-android/gradlew -p native/direct-android --no-daemon :app:assembleRelease \
@@ -349,5 +372,5 @@ keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alia
 ## Differences from the release APK
 
 The engine C code is identical to the code of the release APK: all 66 files match `engine-sources.sha256`.
-The release APKs also use a CPU profile of the engine (profile-guided optimization).
-This build does not, so the engine can run somewhat slower than in the release APK.
+The engine is compiled with the same flags and the same CPU profile as the release APK.
+The Rust host is built with the standard Rust compiler instead of the custom one used for the releases.
