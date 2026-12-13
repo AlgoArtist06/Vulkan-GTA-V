@@ -1,0 +1,67 @@
+{
+  "10899": {
+    "unit": "game_0.c",
+    "signature": "f32 w2c_gta5__native_f10899(w2c_gta5__native* instance, u64 var_p0, f32 var_p1) {",
+    "sha256": "7bbe75717e8c114a1e36f3c5c96f114db54d3085f44bfda3d057998a1962a87f"
+  },
+  "50647": {
+    "unit": "game_31.c",
+    "signature": "f32 w2c_gta5__native_f50647(w2c_gta5__native* instance, u32 var_p0) {",
+    "sha256": "012c00913ca598d93f56de87a83b3bf75b19c455a42a6619ee44dba638e7082b"
+  },
+  "81508": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f81508(w2c_gta5__native* instance, u32 var_p0, f32 var_p1) {",
+    "sha256": "c05f01be70a5dadc82d6e4bcc3962f9048c892dba13009e05b891903e23d77f3"
+  },
+  "81509": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f81509(w2c_gta5__native* instance, u32 var_p0, f32 var_p1) {",
+    "sha256": "d8a6cde0b33b3c1a278df422acf6e4900ff6e4d2f553413ce5cb8f7398c0ddbf"
+  },
+  "81512": {
+    "unit": "game_55.c",
+    "signature": "u32 w2c_gta5__native_f81512(w2c_gta5__native* instance, u32 var_p0) {",
+    "sha256": "6bc9a6dd772fd516859ad0438197c978ccd6cfdc83e07df1c4fff9fda05f6fdf"
+  },
+  "80969": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f80969(w2c_gta5__native* instance) {",
+    "sha256": "3a960a468c9c567d017ed0623944f21f11b24666822084169e60e4b7fd0ea3fe"
+  },
+  "81502": {
+    "unit": "game_55.c",
+    "signature": "u32 w2c_gta5__native_f81502(w2c_gta5__native* instance, u32 var_p0) {",
+    "sha256": "bdfdee71929532b9362db6ec20f0e90b484eac542e18835fd3e675d7ab3af82a"
+  },
+  "81490": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f81490(w2c_gta5__native* instance, u64 var_p0, f32 var_p1) {",
+    "sha256": "f88563a611455a8ffcf7f5d57130d3dea3161f1ec3bfdc83528d5bb500504a39"
+  },
+  "81493": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f81493(w2c_gta5__native* instance, u64 var_p0) {",
+    "sha256": "0b17f8e0685c269426ea489e52392235123e22db23baf7ae08130bd3541d7ae1"
+  },
+  "81498": {
+    "unit": "game_55.c",
+    "signature": "u32 w2c_gta5__native_f81498(w2c_gta5__native* instance, u64 var_p0, u64 var_p1) {",
+    "sha256": "171e902d30129f6dcc20528f5590a3519093e0be6bfb66b4248c929ca2d9012b"
+  },
+  "80987": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f80987(w2c_gta5__native* instance, u64 var_p0, u32 var_p1) {",
+    "sha256": "d27b11c2a3050042c57f3ea2e32b9a0b2d53667637589180604fb692675b92d3"
+  },
+  "81501": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f81501(w2c_gta5__native* instance, u32 var_p0) {",
+    "sha256": "dd5ae25619a0b3aacf1f4ec35f4e1bcf951110612677bac0d07a286152225a39"
+  },
+  "80958": {
+    "unit": "game_55.c",
+    "signature": "void w2c_gta5__native_f80958(w2c_gta5__native* instance) {",
+    "sha256": "46815ed979493a5cc52bb5e2b0ff451104087320e9cc44e1d980dca0f527bb23"
+  }
+}
