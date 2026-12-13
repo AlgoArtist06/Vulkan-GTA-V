@@ -20,3 +20,7 @@ local.properties
 
 .DS_Store
 ._*
+
+# Built on the player's computer from their own game files; never committed
+/out/
+native/direct-c/generated-native-wait/
