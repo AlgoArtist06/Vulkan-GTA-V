@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CRATES: input platform vk-renderer direct-host
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    env:
+      # The toolchain the release library is built with.
+      RUSTUP_TOOLCHAIN: 1.97.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+      # ash links libvulkan, which the host tests need.
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/input
+            native/platform
+            native/vk-renderer
+            native/direct-host
+      - name: Check for Android, warnings as errors
+        env:
+          RUSTFLAGS: -D warnings
+        run: for crate in $CRATES; do cargo check --locked --target aarch64-linux-android --manifest-path "native/$crate/Cargo.toml"; done
+      - name: Test
+        run: for crate in $CRATES; do cargo test --locked --manifest-path "native/$crate/Cargo.toml"; done
+
+  installer:
+    name: Installer
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: installer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: installer/go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go vet ./...
+      - name: Build for Windows, macOS and Linux
+        run: for os in windows darwin linux; do GOOS=$os go build -trimpath -o /dev/null .; done
+
+  android:
+    name: Android app
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: native/direct-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      # Java and resources only: the engine library is not in this repository.
+      - run: gradle assembleDebug
