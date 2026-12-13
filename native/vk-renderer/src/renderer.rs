@@ -2834,8 +2834,8 @@ impl NativeRenderer {
                 let raw = match self.create_draw_pipeline(&key, layout, vs, ps_info.as_ref().map(|info| info.1), &input.attributes, &steps)? {
                     Ok(raw) => raw,
                     Err(error) if skippable(error) => {
-                        eprintln!("GtaDirectHost: skipping draws with VS={vs_id} PS={ps_id}: vkCreateGraphicsPipelines: {error}{}",
-                            if conform.is_some() { " (vertex outputs were conformed to the pixel inputs)" } else { "" });
+                        warn(&format!("skipping draws with VS={vs_id} PS={ps_id}: vkCreateGraphicsPipelines: {error}{}",
+                            if conform.is_some() { " (vertex outputs were conformed to the pixel inputs)" } else { "" }));
                         self.failed_pipelines.insert(key);
                         self.draw_scratch = scratch;
                         return Ok(());
@@ -3947,6 +3947,18 @@ impl NativeRenderer {
 /// the device unusable: the draws that need it are skipped. Out of memory and device loss stay fatal.
 fn skippable(error: vk::Result) -> bool {
     !matches!(error, vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_DEVICE_LOST)
+}
+
+/// A warning in the system log under the host's tag. Android discards an app's stderr.
+fn warn(text: &str) {
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        unsafe extern "C" { fn __android_log_write(priority: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32; }
+        if let Ok(text) = std::ffi::CString::new(text) { unsafe { __android_log_write(5, c"GtaDirectHost".as_ptr(), text.as_ptr()) }; }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("GtaDirectHost: {text}");
 }
 
 fn depth_state_present(key: &PipelineKey) -> bool { key.depth != vk::Format::UNDEFINED }
