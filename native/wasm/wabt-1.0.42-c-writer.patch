@@ -1,0 +1,80 @@
+diff --git a/src/c-writer.cc b/src/c-writer.cc
+index ef4a2bd..bdf946b 100644
+--- a/src/c-writer.cc
++++ b/src/c-writer.cc
+@@ -1611,6 +1611,35 @@ void CWriter::WriteSourceTop() {
+ 
+   if (module_->features_used.threads) {
+     Write(s_atomicops_source_declarations);
++    Write(R"GTA(
++#include "native_wait.h"
++
++/* Direct native synchronization; bounds and alignment precede pointer arithmetic. */
++static inline u32 gta_wait32_shared(wasm_rt_shared_memory_t* m, u64 a, u32 e, int64_t t) {
++  RANGE_CHECK(m, a, 4); ATOMIC_ALIGNMENT_CHECK(a, u32);
++  return gta_native_wait32((const void*)m->data, (void*)(m->data + a), e, t);
++}
++static inline u32 gta_wait64_shared(wasm_rt_shared_memory_t* m, u64 a, u64 e, int64_t t) {
++  RANGE_CHECK(m, a, 8); ATOMIC_ALIGNMENT_CHECK(a, u64);
++  return gta_native_wait64((const void*)m->data, (void*)(m->data + a), e, t);
++}
++static inline u32 gta_notify_shared(wasm_rt_shared_memory_t* m, u64 a, u32 n) {
++  RANGE_CHECK(m, a, 4); ATOMIC_ALIGNMENT_CHECK(a, u32);
++  return gta_native_notify((const void*)m->data, (void*)(m->data + a), n);
++}
++static inline u32 gta_wait32(wasm_rt_memory_t* m, u64 a, u32 e, int64_t t) {
++  RANGE_CHECK(m, a, 4); ATOMIC_ALIGNMENT_CHECK(a, u32);
++  (void)e; (void)t; TRAP(UNREACHABLE); return 0;
++}
++static inline u32 gta_wait64(wasm_rt_memory_t* m, u64 a, u64 e, int64_t t) {
++  RANGE_CHECK(m, a, 8); ATOMIC_ALIGNMENT_CHECK(a, u64);
++  (void)e; (void)t; TRAP(UNREACHABLE); return 0;
++}
++static inline u32 gta_notify(wasm_rt_memory_t* m, u64 a, u32 n) {
++  RANGE_CHECK(m, a, 4); ATOMIC_ALIGNMENT_CHECK(a, u32);
++  (void)n; return 0;
++}
++)GTA");
+   }
+ }
+ 
+@@ -4407,12 +4436,36 @@ void CWriter::Write(const ExprList& exprs) {
+         return;
+       }
+ 
+-      case ExprType::AtomicWait:
+-      case ExprType::AtomicNotify:
++      // GTA_NATIVE_ATOMIC_WAIT_CODEGEN
++      case ExprType::AtomicWait: {
++        const auto& inst = *cast<AtomicWaitExpr>(&expr);
++        Memory* memory = module_->memories[module_->GetMemoryIndex(inst.memidx)];
++        const char* operation = inst.opcode == Opcode::MemoryAtomicWait32
++                                    ? "gta_wait32" : "gta_wait64";
++        Write(StackVar(2, Type::I32), " = ", GetMemoryAPIString(*memory, operation),
++              "(", ExternalInstancePtr(ModuleFieldType::Memory, memory->name), ", ");
++        WriteMemoryAddress(2, memory, inst.offset);
++        Write(", ", StackVar(1), ", (int64_t)", StackVar(0), ");", Newline());
++        DropTypes(3);
++        PushType(Type::I32);
++        break;
++      }
++      case ExprType::AtomicNotify: {
++        const auto& inst = *cast<AtomicNotifyExpr>(&expr);
++        Memory* memory = module_->memories[module_->GetMemoryIndex(inst.memidx)];
++        Write(StackVar(1, Type::I32), " = ", GetMemoryAPIString(*memory, "gta_notify"),
++              "(", ExternalInstancePtr(ModuleFieldType::Memory, memory->name), ", ");
++        WriteMemoryAddress(1, memory, inst.offset);
++        Write(", ", StackVar(0), ");", Newline());
++        DropTypes(2);
++        PushType(Type::I32);
++        break;
++      }
+       case ExprType::CallRef:
+       case ExprType::ReturnCallRef:
+       case ExprType::Quaternary:
+-        UNIMPLEMENTED("...");
++        fprintf(stderr, "unsupported expression type %d\n", static_cast<int>(expr.type()));
++        UNIMPLEMENTED("native C conversion");
+         break;
+     }
+   }
