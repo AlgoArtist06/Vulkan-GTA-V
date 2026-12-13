@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.request
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,10 @@ WABT = ('https://github.com/WebAssembly/wabt', 'ff0ef7e0009402740c805a9744c09b05
 PICOSHA2 = ('https://github.com/okdshin/PicoSHA2', '27fcf6979298949e8a462e16d09a0351c18fcaf2')
 SIMDE = ('https://github.com/simd-everywhere/simde', '71fd833d9666141edcd1d3c109a80e228303d8d7')
 NDK_VERSION = '30.0.16248370'
+# LLVM profile of the engine from benchmark runs on a Galaxy S24 (function hashes and counters, no game code).
+PGO_PROFILE_URL = 'https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/engine-profile-1/engine.profdata'
+PGO_PROFILE_SHA256 = 'e0a101cfb4a68acbed98be8bb4491feefd2896893054b598f1cc1b56cd923245'
+PGO_FLAGS = ['-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin']
 
 # The order the engine patches were developed and applied in. The result is checked
 # against native/direct-c/engine-sources.sha256, so a change here shows up at once.
@@ -115,6 +120,9 @@ class Build:
         self.game = args.game.expanduser().resolve()
         self.out = args.out.expanduser().resolve()
         self.jobs = args.jobs
+        self.pgo = args.pgo
+        self.pgo_source = args.pgo_profile
+        self.profile = self.out / 'tools' / ('engine-' + PGO_PROFILE_SHA256[:12] + '.profdata')
         self.input = self.out / 'input'
         self.sdk = self.find_sdk(args.sdk)
         self.ndk = self.sdk / 'ndk' / NDK_VERSION
@@ -307,8 +315,30 @@ def engine_sources():
     return sorted(GENERATED.glob('game_*.c'), key=lambda p: int(p.stem.split('_')[1]))
 
 
+def fetch_profile(build):
+    if not build.pgo:
+        return 'skipped (--no-pgo)'
+    if build.profile.is_file() and sha256_file(build.profile) == PGO_PROFILE_SHA256:
+        return 'already downloaded'
+    temporary = build.profile.with_suffix('.part')
+    if build.pgo_source:
+        shutil.copyfile(build.pgo_source.expanduser(), temporary)
+    else:
+        try:
+            with urllib.request.urlopen(PGO_PROFILE_URL, timeout=60) as source, open(temporary, 'wb') as target:
+                shutil.copyfileobj(source, target, 1 << 20)
+        except OSError as error:
+            raise BuildError('Could not download the engine profile (' + str(error) + '). '
+                             'Download ' + PGO_PROFILE_URL + ' yourself and pass --pgo-profile PATH, or build with --no-pgo.')
+    require(sha256_file(temporary) == PGO_PROFILE_SHA256, 'The engine profile has an unexpected SHA-256.')
+    temporary.replace(build.profile)
+    return 'SHA-256 verified'
+
+
 def compile_engine(build):
     flags = COMMON_FLAGS + ['-I' + str(build.out / 'tools/simde')]
+    if build.pgo:
+        flags += ['-fprofile-use=' + str(build.profile)] + PGO_FLAGS
     compile_objects(build, engine_sources(), flags, build.out / 'engine')
     return '64 objects'
 
@@ -343,7 +373,8 @@ def link(build):
     response.write_text('\n'.join('"' + str(p) + '"' for p in [*engine, *host, rust]) + '\n')
     library = build.out / 'jniLibs/arm64-v8a/libgta5_direct.so'
     library.parent.mkdir(parents=True, exist_ok=True)
-    run([build.clang, '-shared', '-Wl,--no-undefined', '-Wl,--gc-sections', '-Wl,-z,max-page-size=16384',
+    hot_cold = ['-Wl,-z,keep-text-section-prefix'] if build.pgo else []
+    run([build.clang, '-shared', '-Wl,--no-undefined', *hot_cold, '-Wl,--gc-sections', '-Wl,-z,max-page-size=16384',
          '-Wl,-soname,libgta5_direct.so', '@' + str(response), '-landroid', '-llog', '-laaudio',
          '-lmediandk', '-lvulkan', '-ldl', '-lm', '-o', library], log=build.out / 'logs/link.log')
     symbols = subprocess.run([str(build.ndk_bin / 'llvm-readelf'), '--dyn-syms', '--wide', str(library)],
@@ -430,6 +461,7 @@ STEPS = (
     ('Build wasm2c 1.0.42 with the native wait patch', build_wasm2c),
     ('Generate and patch the engine C sources', generate_engine),
     ('Fetch SIMDe', fetch_simde),
+    ('Fetch the engine profile for PGO', fetch_profile),
     ('Compile the engine', compile_engine),
     ('Compile the native C host', compile_host),
     ('Build the Rust host and Vulkan renderer', build_rust),
@@ -446,6 +478,9 @@ def main():
     parser.add_argument('--sdk', help='Android SDK folder (default: ANDROID_HOME or ANDROID_SDK_ROOT)')
     parser.add_argument('--out', type=Path, default=REPO / 'out', help='build folder (default: out/ in this repository)')
     parser.add_argument('--jobs', type=int, default=3, help='parallel compilers; each needs about 1 GB of RAM')
+    parser.add_argument('--no-pgo', dest='pgo', action='store_false',
+                        help='compile the engine without its CPU profile (slower game, no profile download)')
+    parser.add_argument('--pgo-profile', type=Path, help='use this local copy of engine.profdata instead of downloading it')
     args = parser.parse_args()
     try:
         build = Build(args)
