@@ -80,6 +80,14 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def remove_tree(path):
+    """rmtree that tolerates files vanishing during removal: on exFAT, macOS deletes ._ files with their partner."""
+    def ignore_vanished(function, name, error):
+        if not issubclass(error[0], FileNotFoundError):
+            raise error[1]
+    shutil.rmtree(path, onerror=ignore_vanished)
+
+
 def run(command, cwd=None, env=None, log=None):
     command = [str(part) for part in command]
     if log is None:
@@ -134,7 +142,7 @@ def find_game_files(build):
         return 'already copied'
     require(build.game.exists(), 'Game files not found: ' + str(build.game))
     if title.exists():
-        shutil.rmtree(title)
+        remove_tree(title)
     (title / 'art').mkdir(parents=True)
     temporary = wasm.with_suffix('.part')
     if build.game.is_file():
@@ -196,7 +204,7 @@ def fetch_git(url, commit, destination):
                               capture_output=True, text=True).stdout.strip()
         if head == commit:
             return
-        shutil.rmtree(destination)
+        remove_tree(destination)
     destination.mkdir(parents=True, exist_ok=True)
     git = tool('git', 'Install Git.')
     run([git, 'init', '-q', destination])
@@ -215,7 +223,7 @@ def build_wasm2c(build):
     cmake = tool('cmake', 'Install CMake 3.16 or later.')
     ninja = tool('ninja', 'Install Ninja.')
     if source.exists():
-        shutil.rmtree(source)
+        remove_tree(source)
     fetch_git(*WABT, source)
     fetch_git(*PICOSHA2, source / 'third_party/picosha2')
     run(['git', '-C', source, 'apply', patch])
@@ -244,7 +252,7 @@ def generate_engine(build):
     if engine_sources_match():
         return 'already generated'
     if GENERATED.exists():
-        shutil.rmtree(GENERATED)
+        remove_tree(GENERATED)
     GENERATED.mkdir()
     run([build.out / 'tools/wabt-build/wasm2c', '--enable-threads', '--no-debug-names', '--num-outputs=64',
          '--module-name=gta5_native', '-o', GENERATED / 'game.c', build.input / 'game-patched.wasm'])
@@ -371,7 +379,7 @@ def stage_title(build):
     source = build.input / 'title'
     title = build.out / 'title-assets/title'
     if title.exists():
-        shutil.rmtree(title)
+        remove_tree(title)
     (title / 'art').mkdir(parents=True)
     for art in sorted((source / 'art').glob('*.webp')):
         if visible(art):
@@ -395,7 +403,8 @@ def debug_keystore():
 
 def package(build):
     debug_keystore()
-    gradle_dir = build.out / 'gradle'
+    # Outside --out: on exFAT, macOS adds ._ files that break Gradle's resource and dex tasks.
+    gradle_dir = Path.home() / '.cache/gta5-apk/gradle'
     built = gradle_dir / 'outputs/apk/release/app-release.apk'
     if built.exists():
         built.unlink()
@@ -450,7 +459,7 @@ def main():
     except BuildError as error:
         print('error: ' + str(error), file=sys.stderr)
         return 1
-    print('Done. Install ' + str(build.out / 'GTA-V.apk') + ' with the installer (see BUILDING.md).')
+    print('Done. Install ' + str(build.out / 'GTA-V.apk') + ' with the installer (see SETUP.md).')
     return 0
 
 
