@@ -1,15 +1,15 @@
 {
-  "version": "1.0.3",
+  "version": "1.0.4",
   "repository": "AlgoArtist06/Vulkan-GTA-V",
   "apk": {
     "name": "GTA-V.apk",
-    "url": "https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.3/GTA-V.apk",
-    "sha256": "ac432dcf0e491f9a310db018cf436ab30dc5c57eab790fdf79663583f7c2ae38",
-    "bytes": 80467207
+    "url": "https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.4/GTA-V.apk",
+    "sha256": "7ff3e58b4e3117b0e3f97a795fef42a042cbd3e11d4bc69762ef7e981135b0b5",
+    "bytes": 80458547
   },
   "patches": {
     "name": "GTA-V-native-patches.zip",
-    "url": "https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.3/GTA-V-native-patches.zip",
+    "url": "https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.4/GTA-V-native-patches.zip",
     "sha256": "5599b5814868330d9a70586ebaf967b4cd3f99658a1c0684af60927ce96e41bb",
     "bytes": 22503
   }
