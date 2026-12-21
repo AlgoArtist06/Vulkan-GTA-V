@@ -34,6 +34,19 @@ OVERRIDES = [
     ('PM_QUIT_GAME', True, 'Are you sure you want to exit the game?'),
     ('EXIT_SURE', True, 'Are you sure you want to exit the game?'),
     ('WARNING_EXIT_WINDOWS', True, 'EXIT GAME'),
+    # Los Santos Customs: the shop script is newer than the base text tables.
+    ('CMOD_MOD_BUMF', False, 'Front Bumpers'),
+    ('CMOD_BUMF_T', False, 'FRONT BUMPERS'),
+    ('CMOD_MOD_BUMR', False, 'Rear Bumpers'),
+    ('CMOD_BUMR_T', False, 'REAR BUMPERS'),
+    ('CMOD_MOD_HRN2', False, 'Standard Horns'),
+    ('CMOD_HRN2_T', False, 'STANDARD HORNS'),
+    ('CMOD_MOD_HRN3', False, 'Musical Horns'),
+    ('CMOD_HRN3_T', False, 'MUSICAL HORNS'),
+    ('CMOD_MOD_HRN4', False, 'Loop Horns'),
+    ('CMOD_HRN4_T', False, 'LOOP HORNS'),
+    ('CMOD_MOD_E', False, 'EXIT'),
+    ('CMOD_EXIT_CONF', False, 'Are you sure you want to leave the shop?'),
 ]
 
 
