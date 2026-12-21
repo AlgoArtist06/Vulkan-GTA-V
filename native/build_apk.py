@@ -49,7 +49,8 @@ ENGINE_PATCHES = (
     'text_overrides', 'plain_dsp', 'dxvk_emit', 'alloc_guards', 'csm_locals', 'debug_input',
     'opus_resample', 'deferred_resource_release', 'unavailable_movies', 'movie_backend',
     'readback_before_free', 'release_freed', 'virtual_pad', 'no_hang_watchdog', 'shared_table',
-    'release_malloc', 'skeleton_names', 'scenario_blockers',
+    'release_malloc', 'skeleton_names', 'scenario_blockers', 'missing_texture_dicts',
+    'missing_scaleform_movies',
 )
 
 COMMON_FLAGS = [
@@ -374,9 +375,10 @@ def link(build):
     library = build.out / 'jniLibs/arm64-v8a/libgta5_direct.so'
     library.parent.mkdir(parents=True, exist_ok=True)
     hot_cold = ['-Wl,-z,keep-text-section-prefix'] if build.pgo else []
-    run([build.clang, '-shared', '-Wl,--no-undefined', *hot_cold, '-Wl,--gc-sections', '-Wl,-z,max-page-size=16384',
-         '-Wl,-soname,libgta5_direct.so', '@' + str(response), '-landroid', '-llog', '-laaudio',
-         '-lmediandk', '-lvulkan', '-ldl', '-lm', '-o', library], log=build.out / 'logs/link.log')
+    run([build.clang, '-shared', '-Wl,--no-undefined', *hot_cold, '-Wl,--gc-sections', '-Wl,--strip-all',
+         '-Wl,-z,max-page-size=16384', '-Wl,-soname,libgta5_direct.so', '@' + str(response),
+         '-landroid', '-llog', '-laaudio', '-lmediandk', '-lvulkan', '-ldl', '-lm', '-o', library],
+        log=build.out / 'logs/link.log')
     symbols = subprocess.run([str(build.ndk_bin / 'llvm-readelf'), '--dyn-syms', '--wide', str(library)],
                              capture_output=True, text=True).stdout
     missing = [m for m in JNI_METHODS if 'Java_com_algoartist_gta5native_NativeBridge_' + m not in symbols]

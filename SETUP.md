@@ -220,7 +220,7 @@ $OUT/tools/wabt-build/wasm2c --enable-threads --no-debug-names --num-outputs=64 
   --module-name=gta5_native -o $G/game.c $OUT/input/game-patched.wasm
 ```
 
-Then run the 28 patch scripts in this exact order.
+Then run the 30 patch scripts in this exact order.
 
 ```sh
 cd $REPO/native/direct-c
@@ -233,7 +233,7 @@ for p in video_memory tso memory_bar no_tessellation gtadrawblit_passes skipped_
 done
 python3 patch_movie_backend.py --apply
 for p in readback_before_free release_freed virtual_pad no_hang_watchdog shared_table \
-         release_malloc skeleton_names scenario_blockers; do
+         release_malloc skeleton_names scenario_blockers missing_texture_dicts missing_scaleform_movies; do
   python3 patch_$p.py
 done
 cd generated-native-wait && shasum -a 256 -c ../engine-sources.sha256
@@ -247,7 +247,7 @@ The patches do these things:
 | --- | --- |
 | `shared_ops`, `fast_memory`, `tso`, `plain_dsp`, `shared_table` | Compile shared-memory accesses to direct loads and stores, keep x86 memory ordering where threads share data, and let all engine threads share one function table. |
 | `video_memory`, `streaming_budget`, `alloc_guards`, `readback_before_free`, `release_freed`, `release_malloc`, `deferred_resource_release` | Report video memory, give texture streaming its own budget, return freed memory to Android, and free GPU resources only after the GPU is done with them. |
-| `memory_bar`, `no_tessellation`, `minimap_layout`, `text_overrides`, `gtadrawblit_passes`, `csm_locals`, `dxvk_emit` | Fix the menus, the minimap layout, missing text, shader pass numbers, and shadow effects, and keep tessellation off. |
+| `memory_bar`, `no_tessellation`, `minimap_layout`, `text_overrides`, `missing_texture_dicts`, `missing_scaleform_movies`, `gtadrawblit_passes`, `csm_locals`, `dxvk_emit` | Fix the menus, the minimap layout, missing text, shop menus that wait for textures and movies the game files lack, shader pass numbers, and shadow effects, and keep tessellation off. |
 | `skipped_thread_pool`, `no_hang_watchdog`, `skeleton_names`, `scenario_blockers` | Fix a thread-pool shutdown, stop the web port's hang watchdog, skip a per-frame lookup, and bound an array loop. |
 | `opus_resample`, `unavailable_movies`, `movie_backend` | Faster Opus audio resampling and native AV1 video playback. |
 | `debug_input`, `virtual_pad` | Keyboard shortcuts and the touch-screen gamepad. |

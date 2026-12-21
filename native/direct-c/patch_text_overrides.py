@@ -34,6 +34,32 @@ OVERRIDES = [
     ('PM_QUIT_GAME', True, 'Are you sure you want to exit the game?'),
     ('EXIT_SURE', True, 'Are you sure you want to exit the game?'),
     ('WARNING_EXIT_WINDOWS', True, 'EXIT GAME'),
+    # Los Santos Customs: the shop script is newer than the base text tables.
+    ('CMOD_MOD_BUMF', False, 'Front Bumpers'),
+    ('CMOD_BUMF_T', False, 'FRONT BUMPERS'),
+    ('CMOD_MOD_BUMR', False, 'Rear Bumpers'),
+    ('CMOD_BUMR_T', False, 'REAR BUMPERS'),
+    ('CMOD_MOD_HRN2', False, 'Standard Horns'),
+    ('CMOD_HRN2_T', False, 'STANDARD HORNS'),
+    ('CMOD_MOD_HRN3', False, 'Musical Horns'),
+    ('CMOD_HRN3_T', False, 'MUSICAL HORNS'),
+    ('CMOD_MOD_HRN4', False, 'Loop Horns'),
+    ('CMOD_HRN4_T', False, 'LOOP HORNS'),
+    ('CMOD_MOD_E', False, 'EXIT'),
+    ('CMOD_EXIT_CONF', False, 'Are you sure you want to leave the shop?'),
+    # Why the pause menu's Replay pages are blocked (pausemenu_sp_repeat, IS_REPEAT_PLAY_BLOCKED).
+    ('PM_RPB_SM_1', False, 'You cannot replay Missions while a mission is in progress.'),
+    ('PM_RPB_SM_2', False, 'You cannot replay Missions right now. Try again in a moment.'),
+    ('PM_RPB_SM_3', False, 'You cannot replay Missions while you are in a shop or a garage.'),
+    ('PM_RPB_SM_4', False, 'You cannot replay Missions while the Creator is running.'),
+    ('PM_RPB_SM_5', False, 'You cannot replay Missions while you are in this garage.'),
+    ('PM_RPB_SM_6', False, 'You cannot replay Missions while Director Mode is running.'),
+    ('PM_RPB_RC_1', False, 'You cannot replay encounters with Strangers and Freaks while a mission is in progress.'),
+    ('PM_RPB_RC_2', False, 'You cannot replay encounters with Strangers and Freaks right now. Try again in a moment.'),
+    ('PM_RPB_RC_3', False, 'You cannot replay encounters with Strangers and Freaks while you are in a shop or a garage.'),
+    ('PM_RPB_RC_4', False, 'You cannot replay encounters with Strangers and Freaks while the Creator is running.'),
+    ('PM_RPB_RC_5', False, 'You cannot replay encounters with Strangers and Freaks while you are in this garage.'),
+    ('PM_RPB_RC_6', False, 'You cannot replay encounters with Strangers and Freaks while Director Mode is running.'),
 ]
 
 

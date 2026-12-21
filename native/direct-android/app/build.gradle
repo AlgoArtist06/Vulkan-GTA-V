@@ -17,9 +17,9 @@ android {
         applicationId 'com.algoartist.gta5native.dev'
         minSdk 31
         targetSdk 35
-        // Above 1.0.1's 20261208, so 1.0.2 installs over it and keeps the game data.
-        versionCode 20261214
-        versionName '1.0.2'
+        // Above 1.0.2's 20261214, so 1.0.3 installs over it and keeps the game data.
+        versionCode 20261221
+        versionName '1.0.3'
         ndk { abiFilters 'arm64-v8a' }
     }
 
