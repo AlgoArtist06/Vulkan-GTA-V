@@ -4,8 +4,8 @@
   "apk": {
     "name": "GTA-V.apk",
     "url": "https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.3/GTA-V.apk",
-    "sha256": "5dbbfed154231e27e78446c5d661a8decdccfe7be1fbfc5f0c401d8e2a4590bc",
-    "bytes": 80465223
+    "sha256": "ac432dcf0e491f9a310db018cf436ab30dc5c57eab790fdf79663583f7c2ae38",
+    "bytes": 80467207
   },
   "patches": {
     "name": "GTA-V-native-patches.zip",
