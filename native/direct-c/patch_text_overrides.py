@@ -47,6 +47,19 @@ OVERRIDES = [
     ('CMOD_HRN4_T', False, 'LOOP HORNS'),
     ('CMOD_MOD_E', False, 'EXIT'),
     ('CMOD_EXIT_CONF', False, 'Are you sure you want to leave the shop?'),
+    # Why the pause menu's Replay pages are blocked (pausemenu_sp_repeat, IS_REPEAT_PLAY_BLOCKED).
+    ('PM_RPB_SM_1', False, 'You cannot replay Missions while a mission is in progress.'),
+    ('PM_RPB_SM_2', False, 'You cannot replay Missions right now. Try again in a moment.'),
+    ('PM_RPB_SM_3', False, 'You cannot replay Missions while you are in a shop or a garage.'),
+    ('PM_RPB_SM_4', False, 'You cannot replay Missions while the Creator is running.'),
+    ('PM_RPB_SM_5', False, 'You cannot replay Missions while you are in this garage.'),
+    ('PM_RPB_SM_6', False, 'You cannot replay Missions while Director Mode is running.'),
+    ('PM_RPB_RC_1', False, 'You cannot replay encounters with Strangers and Freaks while a mission is in progress.'),
+    ('PM_RPB_RC_2', False, 'You cannot replay encounters with Strangers and Freaks right now. Try again in a moment.'),
+    ('PM_RPB_RC_3', False, 'You cannot replay encounters with Strangers and Freaks while you are in a shop or a garage.'),
+    ('PM_RPB_RC_4', False, 'You cannot replay encounters with Strangers and Freaks while the Creator is running.'),
+    ('PM_RPB_RC_5', False, 'You cannot replay encounters with Strangers and Freaks while you are in this garage.'),
+    ('PM_RPB_RC_6', False, 'You cannot replay encounters with Strangers and Freaks while Director Mode is running.'),
 ]
 
 
