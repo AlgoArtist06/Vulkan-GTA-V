@@ -49,7 +49,7 @@ ENGINE_PATCHES = (
     'text_overrides', 'plain_dsp', 'dxvk_emit', 'alloc_guards', 'csm_locals', 'debug_input',
     'opus_resample', 'deferred_resource_release', 'unavailable_movies', 'movie_backend',
     'readback_before_free', 'release_freed', 'virtual_pad', 'no_hang_watchdog', 'shared_table',
-    'release_malloc', 'skeleton_names', 'scenario_blockers',
+    'release_malloc', 'skeleton_names', 'scenario_blockers', 'missing_texture_dicts',
 )
 
 COMMON_FLAGS = [
