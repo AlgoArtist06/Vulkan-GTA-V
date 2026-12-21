@@ -55,7 +55,7 @@ Then click **Open GTA V on phone**.
 
 ## Offline setup and cache
 
-The installer downloads GTA-V.apk and GTA-V-native-patches.zip from the v1.0.2 GitHub release.
+The installer downloads GTA-V.apk and GTA-V-native-patches.zip from the v1.0.3 GitHub release.
 Their SHA-256 checksums are built into the installer.
 Android Platform Tools comes from Google's current download, which is not pinned to one version.
 
@@ -64,9 +64,9 @@ You must already have the assets.
 
 | OS | Default cache folder |
 | --- | --- |
-| Windows | %LocalAppData%/Vulkan-GTA-V/1.0.2/ |
-| macOS | ~/Library/Caches/Vulkan-GTA-V/1.0.2/ |
-| Linux | ~/.cache/Vulkan-GTA-V/1.0.2/ (or $XDG_CACHE_HOME/Vulkan-GTA-V/1.0.2/) |
+| Windows | %LocalAppData%/Vulkan-GTA-V/1.0.3/ |
+| macOS | ~/Library/Caches/Vulkan-GTA-V/1.0.3/ |
+| Linux | ~/.cache/Vulkan-GTA-V/1.0.3/ (or $XDG_CACHE_HOME/Vulkan-GTA-V/1.0.3/) |
 
 The `--cache` option sets a different cache folder.
 The installer checks cached files before it uses them.
