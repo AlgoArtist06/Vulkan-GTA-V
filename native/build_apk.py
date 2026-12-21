@@ -50,7 +50,7 @@ ENGINE_PATCHES = (
     'opus_resample', 'deferred_resource_release', 'unavailable_movies', 'movie_backend',
     'readback_before_free', 'release_freed', 'virtual_pad', 'no_hang_watchdog', 'shared_table',
     'release_malloc', 'skeleton_names', 'scenario_blockers', 'missing_texture_dicts',
-    'missing_scaleform_movies',
+    'missing_scaleform_movies', 'physical_chunks',
 )
 
 COMMON_FLAGS = [
