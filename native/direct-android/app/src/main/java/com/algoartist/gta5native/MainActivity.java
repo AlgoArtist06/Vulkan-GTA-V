@@ -6,6 +6,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -188,6 +189,7 @@ public final class MainActivity extends Activity {
     /** Forwards real hardware/ADB key events. No on-screen keyboard is used. */
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (title != null && title.onKey(event)) return true;
+        if (controls.padKey(event)) return true;
         int vk = windowsVk(event.getKeyCode());
         int action = event.getAction();
         if (vk < 0 || (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP)) {
@@ -208,6 +210,11 @@ public final class MainActivity extends Activity {
         // Consume mapped keys, including Android BACK mapped to Escape, so
         // the Activity cannot leave the native game on a hardware key event.
         return true;
+    }
+
+    /** A physical controller's sticks, triggers and D-pad. */
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        return controls.padMotion(event) || super.dispatchGenericMotionEvent(event);
     }
 
     private static int physicalSource(KeyEvent event) {

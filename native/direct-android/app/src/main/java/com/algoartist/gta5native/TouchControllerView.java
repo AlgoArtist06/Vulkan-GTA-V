@@ -7,7 +7,11 @@ import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.hardware.input.InputManager;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -17,6 +21,7 @@ import android.view.WindowInsets;
  * picks its own on-foot, vehicle, aircraft and menu controls and its prompts name the buttons
  * shown here. Left: a floating move stick. Right: swipe to look (the right stick). Shoulder
  * triggers also look while held, so a thumb can fire and turn; a double tap latches LT.
+ * A physical controller drives the same pad; using it hides these controls until the next touch.
  */
 public final class TouchControllerView extends View {
     /** Native input consumed by the Android host/JNI bridge. */
@@ -39,6 +44,8 @@ public final class TouchControllerView extends View {
     private static final long LATCH_TAP_MS = 300L;
     /** The look stick returns to centre when the finger stops for this long. */
     private static final long LOOK_IDLE_MS = 45L;
+    /** A physical stick at rest reads slightly off centre; a controller that reports a larger flat range uses that. */
+    private static final float DEAD_ZONE = 0.1f;
 
     private enum Shape { ROUND, PILL, SMALL }
 
@@ -121,6 +128,26 @@ public final class TouchControllerView extends View {
         }
     };
     private int radialPointer = -1, radialSelected = -1;
+    // the physical controller: trigger pressure (0 to 1) and the held D-pad bits
+    private float padL2, padR2;
+    private int padHat, padDevice;
+    /** A physical controller was used after the last touch, so nothing is drawn. */
+    private boolean padInUse;
+    /** Android reports no centred stick when a controller disconnects, so the player would walk on. */
+    private final InputManager.InputDeviceListener padRemoval = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) {}
+        @Override public void onInputDeviceChanged(int id) {}
+        @Override public void onInputDeviceRemoved(int id) {
+            if (id != padDevice) return;
+            padInUse = false;
+            if (stickPointer < 0) stickX = stickY = 0;
+            if (lookPointer < 0) lookX = lookY = 0;
+            padL2 = padR2 = 0;
+            padDpad(0);
+            send();
+            invalidate();
+        }
+    };
 
     public TouchControllerView(Context context, Sink sink) {
         super(context);
@@ -196,6 +223,7 @@ public final class TouchControllerView extends View {
     // ---- drawing ---------------------------------------------------------------------------------------
 
     @Override protected void onDraw(Canvas canvas) {
+        if (padInUse) return;
         layoutControls();
         int base = Math.round(255 * opacity);
         for (Control control : controls) if (!hidden(control)) drawControl(canvas, control, (buttons & control.bit) != 0, base);
@@ -306,6 +334,12 @@ public final class TouchControllerView extends View {
     // ---- touch -----------------------------------------------------------------------------------------
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (padInUse && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            // This touch only brings the controls back: nobody aims at a button they cannot see.
+            padInUse = false;
+            invalidate();
+            return true;
+        }
         int index = event.getActionIndex();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
@@ -522,12 +556,126 @@ public final class TouchControllerView extends View {
         dpadBit[pointer] = bit;
     }
 
+    // ---- physical controller ---------------------------------------------------------------------------
+
+    /** Takes a controller's button; false for any other key. */
+    public boolean padKey(KeyEvent event) {
+        int bit = padBit(event);
+        if (bit == 0) return false;
+        if (event.getRepeatCount() > 0) return true;
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        press(bit, down);
+        if (down) usePad(event);
+        send();
+        return true;
+    }
+
+    private static int padBit(KeyEvent event) {
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_BUTTON_A: return A;
+            case KeyEvent.KEYCODE_BUTTON_B: return B;
+            case KeyEvent.KEYCODE_BUTTON_X: return X;
+            case KeyEvent.KEYCODE_BUTTON_Y: return Y;
+            case KeyEvent.KEYCODE_BUTTON_L1: return L1;
+            case KeyEvent.KEYCODE_BUTTON_R1: return R1;
+            case KeyEvent.KEYCODE_BUTTON_L2: return L2;
+            case KeyEvent.KEYCODE_BUTTON_R2: return R2;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: return L3;
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: return R3;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: return BACK;
+            case KeyEvent.KEYCODE_BUTTON_START: return START;
+            default: break;
+        }
+        // Keyboards send these too, and theirs stay keys.
+        if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD)) return 0;
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_DPAD_UP: return UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return LEFT;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return RIGHT;
+            default: return 0;
+        }
+    }
+
+    /** Takes a controller's sticks, triggers and D-pad; false for any other motion. */
+    public boolean padMotion(MotionEvent event) {
+        if (!event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
+        InputDevice device = event.getDevice();
+        boolean linux = linuxAxes(device), used = false;
+        // A finger on the screen keeps its stick.
+        if (stickPointer < 0) {
+            boolean moved = outsideDeadZone(event, device, MotionEvent.AXIS_X, MotionEvent.AXIS_Y);
+            stickX = moved ? event.getAxisValue(MotionEvent.AXIS_X) : 0;
+            stickY = moved ? event.getAxisValue(MotionEvent.AXIS_Y) : 0;
+            used = moved;
+        }
+        if (lookPointer < 0) {
+            int x = linux ? MotionEvent.AXIS_RX : MotionEvent.AXIS_Z, y = linux ? MotionEvent.AXIS_RY : MotionEvent.AXIS_RZ;
+            boolean moved = outsideDeadZone(event, device, x, y);
+            lookX = moved ? event.getAxisValue(x) : 0;
+            lookY = moved ? event.getAxisValue(y) : 0;
+            used |= moved;
+        }
+        padL2 = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
+        padR2 = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
+        if (linux) {
+            padL2 = Math.max(padL2, centredTrigger(event.getAxisValue(MotionEvent.AXIS_Z)));
+            padR2 = Math.max(padR2, centredTrigger(event.getAxisValue(MotionEvent.AXIS_RZ)));
+        }
+        float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X), hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        int hat = (hatX < -0.5f ? LEFT : hatX > 0.5f ? RIGHT : 0) | (hatY < -0.5f ? UP : hatY > 0.5f ? DOWN : 0);
+        padDpad(hat);
+        if (used || padL2 > DEAD_ZONE || padR2 > DEAD_ZONE || hat != 0) usePad(event);
+        send();
+        return true;
+    }
+
+    private void padDpad(int hat) {
+        for (int bit : DPAD_BITS) if (((hat ^ padHat) & bit) != 0) press(bit, (hat & bit) != 0);
+        padHat = hat;
+    }
+
+    private void usePad(InputEvent event) {
+        padDevice = event.getDeviceId();
+        if (padInUse) return;
+        padInUse = true;
+        invalidate();
+    }
+
+    private static boolean has(InputDevice device, int axis) {
+        return device != null && device.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK) != null;
+    }
+
+    /**
+     * Android's right stick is Z, RZ. Pads without an Android layout file can keep the Linux order: RX, RY for the
+     * stick and Z, RZ for the triggers. Z beside dedicated trigger axes is still the stick.
+     */
+    private static boolean linuxAxes(InputDevice device) {
+        boolean triggers = has(device, MotionEvent.AXIS_LTRIGGER) || has(device, MotionEvent.AXIS_BRAKE);
+        return has(device, MotionEvent.AXIS_RX) && has(device, MotionEvent.AXIS_RY) && !(triggers && has(device, MotionEvent.AXIS_Z));
+    }
+
+    /** Android scales Z and RZ as sticks: a trigger there rests at -1, and reads exactly 0 until it first moves. */
+    private static float centredTrigger(float v) { return v == 0 ? 0 : (v + 1) / 2; }
+
+    private static boolean outsideDeadZone(MotionEvent event, InputDevice device, int x, int y) {
+        InputDevice.MotionRange range = device == null ? null : device.getMotionRange(x, InputDevice.SOURCE_JOYSTICK);
+        float flat = range == null ? 0 : range.getFlat();
+        return Math.hypot(event.getAxisValue(x), event.getAxisValue(y)) > Math.max(DEAD_ZONE, flat);
+    }
+
     private static int axis(float v) { return Math.max(0, Math.min(255, Math.round(128 + v * 127))); }
+
+    /** Analog triggers also send their key: the pressure counts then, so a light pull stays light. */
+    private int trigger(int bit, float pressure) {
+        if (pressure > 0) return Math.round(255 * Math.min(1, pressure));
+        return (buttons & bit) != 0 ? 255 : 0;
+    }
 
     /** Sends the pad when it changed. */
     private void send() {
         int sticks = axis(stickX) | axis(stickY) << 8 | axis(lookX) << 16 | axis(lookY) << 24;
-        int triggers = ((buttons & L2) != 0 ? 255 : 0) | ((buttons & R2) != 0 ? 255 << 8 : 0);
+        int triggers = trigger(L2, padL2) | trigger(R2, padR2) << 8;
         if (buttons == sentButtons && sticks == sentSticks && triggers == sentTriggers) return;
         sentButtons = buttons;
         sentSticks = sticks;
@@ -563,7 +711,13 @@ public final class TouchControllerView extends View {
         if (!hasWindowFocus) releaseAllPointers();
     }
 
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getContext().getSystemService(InputManager.class).registerInputDeviceListener(padRemoval, null);
+    }
+
     @Override protected void onDetachedFromWindow() {
+        getContext().getSystemService(InputManager.class).unregisterInputDeviceListener(padRemoval);
         releaseAllPointers();
         super.onDetachedFromWindow();
     }
@@ -582,6 +736,8 @@ public final class TouchControllerView extends View {
         stickPointer = lookPointer = radialPointer = radialSelected = -1;
         anchored = false;
         stickX = stickY = lookX = lookY = 0;
+        padL2 = padR2 = 0;
+        padHat = 0;
         send();
         sink.releaseAll();
         invalidate();
