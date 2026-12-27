@@ -104,6 +104,16 @@ The installer updates the app without uninstalling it, so your saves are kept.
 If a transfer stops, reconnect and run setup again; files that are already correct are not copied again.
 See [INSTALL.md](INSTALL.md) for details and offline setup.
 
+## Controls
+
+The game shows Xbox-style touch controls.
+Swipe on the right side of the screen to look around.
+Hold **MORE**, slide to an item, and release to change the size, opacity, or look speed.
+
+A physical controller works too: built in, USB, or Bluetooth.
+It needs no setup and no key-mapping app.
+The touch controls hide when you use the controller and come back when you touch the screen.
+
 ## Known limitations
 
 - The game has been tested on only two phones. Other phones and GPU drivers may have problems.
