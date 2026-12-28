@@ -4,7 +4,7 @@ An unofficial native Android port of GTA V using Vulkan.
 
 Current release: 1.0.6.
 You install one APK on the phone and open it.
-The app then downloads the game files and starts the game.
+The app then downloads the game files, and you choose Story Mode or Sandbox Mode.
 You do not need a computer.
 
 ## Phone requirements
@@ -60,7 +60,8 @@ The game uses about 6 GB of RAM, so on 8 GB phones Android can close it when oth
 2. On the phone, download [GTA-V.apk](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.6/GTA-V.apk) (about 1.4 GB) from [the 1.0.6 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v1.0.6).
 3. Open the APK and install it. Android asks once if your browser or file manager may install apps.
 4. Open GTA V. The app downloads the 21.2 GB of game files. The bottom of the loading screen shows the progress, the speed and the time left.
-5. Keep the app open until the game starts. If you close it or lose the connection, the download continues where it stopped.
+5. Keep the app open until the download is complete. If you close it or lose the connection, the download continues where it stopped.
+6. Tap **Story Mode** or **Sandbox Mode**. The game does not start until you choose.
 
 **To update from an earlier release, install the new APK over the old app.**
 Do not uninstall the old app first, because that deletes your saves and the game files.
