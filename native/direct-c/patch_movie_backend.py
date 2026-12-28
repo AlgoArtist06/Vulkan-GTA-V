@@ -9,7 +9,8 @@ HERE=Path(__file__).resolve().parent
 PREIMAGES=json.loads((HERE/'fixtures/movie_bridge_preimages.json').read_text())
 MARKER='/* Native AV1 movie backend; unsupported contexts return zero. */'
 CALLS={80958:(4,'0','0'),80969:(2,'0','0'),80987:(3,'var_p1','0'),
-       81493:(5,'var_p0','0'),81498:(1,'var_p1','0'),81512:(12,'var_p0','0')}
+       81493:(5,'var_p0','0'),81498:(1,'var_p1','0'),81512:(12,'var_p0','0'),
+       10893:(13,'var_p0','0')}
 FLOAT_CALLS={10899:(11,'var_p0'),81490:(9,'var_p0'),81508:(6,'var_p0'),81509:(7,'var_p0')}
 
 

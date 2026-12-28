@@ -254,6 +254,9 @@ static void tick(GtaMovieManager *m,w2c_gta5__native *instance) {
     if(!entry->hash||!entry->decoder||!entry->fake){pthread_mutex_unlock(&m->mutex);continue;}
     uint32_t hash=entry->hash,flags=read32(m,entry->movie+96);
     if(flags&4){pthread_mutex_unlock(&m->mutex);close_movie(m,instance,hash);continue;}
+    /* Stop (64) and pause (128) are requests: the engine's own update handled each one once. The pause menu
+     * asks for 128 and later resumes only movies marked as paused (1). */
+    if((flags&(64|128))&&!(flags&8)){flags=(flags&~(64u|128u|2u|1u))|(flags&128?1u:0u);write32(m,entry->movie+96,flags);}
     GtaMovieStatus s={0};gta_movie_decoder_status(entry->decoder,&s);
     publish_status(m,entry,&s);
     if(s.finished||s.failed){write32(m,entry->fake+32,1);write32(m,entry->movie+96,flags&~2u);write8(m,entry->bw+172,0);}
@@ -281,10 +284,10 @@ uint32_t gta_movie_manager_call(GtaMovieManager *m,w2c_gta5__native *instance,ui
   if(op==4){for(unsigned i=0;i<MOVIE_LIMIT;i++){uint32_t hash=m->slots[i].hash;if(hash)close_movie(m,instance,hash);}return 0;}
   pthread_mutex_lock(&m->mutex);
   Movie *entry=(op==5||op==9)?by_movie(m,a):find(m,(uint32_t)a);
-  if(op==11){entry=NULL;for(unsigned i=0;i<MOVIE_LIMIT;i++)if(m->slots[i].bw==a&&m->slots[i].hash){entry=&m->slots[i];break;}}
+  if(op==11||op==13){entry=NULL;for(unsigned i=0;i<MOVIE_LIMIT;i++)if(m->slots[i].bw==a&&m->slots[i].hash){entry=&m->slots[i];break;}}
   if(!entry||!entry->decoder||!entry->fake){pthread_mutex_unlock(&m->mutex);return 0;}
   uint32_t answer=0,flags=read32(m,entry->movie+96);
-  if(op==5) {
+  if(op==5||op==13) {
     GtaMovieStatus s={0};gta_movie_decoder_status(entry->decoder,&s);
     if(s.failed)publish_status(m,entry,&s);
     else {

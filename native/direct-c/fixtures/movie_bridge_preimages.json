@@ -63,5 +63,10 @@
     "unit": "game_55.c",
     "signature": "void w2c_gta5__native_f80958(w2c_gta5__native* instance) {",
     "sha256": "46815ed979493a5cc52bb5e2b0ff451104087320e9cc44e1d980dca0f527bb23"
+  },
+  "10893": {
+    "unit": "game_0.c",
+    "signature": "void w2c_gta5__native_f10893(w2c_gta5__native* instance, u64 var_p0) {",
+    "sha256": "6607914cf22684dacb658eb1200f38b42672d4aabc8bffb77e68da291076cdbe"
   }
 }
