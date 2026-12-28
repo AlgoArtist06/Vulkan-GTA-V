@@ -9,15 +9,14 @@
 #include <math.h>
 
 #ifdef __ANDROID__
+#include <android/asset_manager.h>
 #include <android/hardware_buffer.h>
 #include <aaudio/AAudio.h>
-#include <fcntl.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 struct GtaMovieDecoder {
@@ -123,10 +122,10 @@ static void audio_close(MovieAudio *a) {
   memset(a,0,sizeof(*a));a->pending=-1;
 }
 
-static int audio_open(GtaMovieDecoder *d,MovieAudio *a,int fd,int64_t bytes) {
+static int audio_open(GtaMovieDecoder *d,MovieAudio *a,int fd,int64_t start,int64_t length) {
   a->pending=-1;a->encoding=2;
   a->extractor=AMediaExtractor_new();
-  if(!a->extractor||AMediaExtractor_setDataSourceFd(a->extractor,fd,0,bytes)!=AMEDIA_OK)goto fail;
+  if(!a->extractor||AMediaExtractor_setDataSourceFd(a->extractor,fd,start,length)!=AMEDIA_OK)goto fail;
   AMediaFormat *format=NULL;
   for(size_t i=0;i<AMediaExtractor_getTrackCount(a->extractor);i++) {
     AMediaFormat *f=AMediaExtractor_getTrackFormat(a->extractor,i);const char *mime=NULL;
@@ -274,18 +273,26 @@ static int audio_step(GtaMovieDecoder *d,MovieAudio *a,int playing,int64_t targe
   return 0;
 }
 
+static AAssetManager *_Atomic movie_assets;
+void gta_movie_assets(struct AAssetManager *assets) {movie_assets=assets;}
+int gta_movie_source(const char *asset,int64_t *start,int64_t *length) {
+  AAsset *entry=movie_assets?AAssetManager_open(movie_assets,asset,AASSET_MODE_UNKNOWN):NULL;if(!entry)return -1;
+  off64_t from=0,bytes=0;int fd=AAsset_openFileDescriptor64(entry,&from,&bytes);AAsset_close(entry);
+  *start=from;*length=bytes;return fd;
+}
+
 static void *decode_worker(void *argument) {
   GtaMovieDecoder *d=argument;
   AMediaExtractor *extractor=NULL;AMediaFormat *format=NULL;AMediaCodec *codec=NULL;
   AImageReader *reader=NULL;ANativeWindow *window=NULL;
   MovieAudio audio={.pending=-1};
   int fd=-1,started=0;media_status_t rc;
-  fd=open(d->path,O_RDONLY|O_CLOEXEC);
-  struct stat file;
-  if(fd<0||fstat(fd,&file)||file.st_size<=0){failure(d,"open movie",-1);goto done;}
+  int64_t start=0,length=0;
+  fd=gta_movie_source(d->path,&start,&length);
+  if(fd<0||length<=0){failure(d,"open movie",-1);goto done;}
   extractor=AMediaExtractor_new();
   if(!extractor){failure(d,"create media extractor",-1);goto done;}
-  rc=AMediaExtractor_setDataSourceFd(extractor,fd,0,file.st_size);
+  rc=AMediaExtractor_setDataSourceFd(extractor,fd,start,length);
   if(rc!=AMEDIA_OK){failure(d,"read MP4 movie",rc);goto done;}
   size_t tracks=AMediaExtractor_getTrackCount(extractor);int selected=-1;
   for(size_t i=0;i<tracks;i++) {
@@ -321,7 +328,7 @@ static void *decode_worker(void *argument) {
   rc=AMediaCodec_start(codec);
   if(rc!=AMEDIA_OK){failure(d,"start Android AV1 decoder",rc);goto done;}
   started=1;
-  if(audio_open(d,&audio,fd,file.st_size))goto done;
+  if(audio_open(d,&audio,fd,start,length))goto done;
   pthread_mutex_lock(&d->mutex);
   d->status.width=(uint32_t)width;d->status.height=(uint32_t)height;d->status.duration_us=duration;
   d->anchor_ns=clock_ns();
@@ -471,6 +478,8 @@ void gta_movie_decoder_close(GtaMovieDecoder *d) {
 }
 #else
 GtaMovieDecoder *gta_movie_decoder_open(const char *path){(void)path;return NULL;}
+void gta_movie_assets(struct AAssetManager *a){(void)a;}
+int gta_movie_source(const char *p,int64_t *s,int64_t *l){(void)p;(void)s;(void)l;return -1;}
 void gta_movie_decoder_control(GtaMovieDecoder *d,int p,int l,int64_t s){(void)d;(void)p;(void)l;(void)s;}
 void gta_movie_decoder_volume(GtaMovieDecoder *d,float l,float r){(void)d;(void)l;(void)r;}
 void gta_movie_decoder_notify(GtaMovieDecoder *d,GtaMovieNotify n,void *c){(void)d;(void)n;(void)c;}

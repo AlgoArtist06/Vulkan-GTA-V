@@ -8,7 +8,7 @@
 
 typedef struct GtaMovieManager GtaMovieManager;
 typedef int (*GtaMovieFrameCallback)(void *,uint32_t,uint8_t *,size_t,uint64_t *,uint32_t *,uint32_t *);
-GtaMovieManager *gta_movie_manager_create(wasm_rt_shared_memory_t *,const char *assets_root);
+GtaMovieManager *gta_movie_manager_create(wasm_rt_shared_memory_t *);
 /* Configure before publishing the manager; the session owns this live flag. */
 void gta_movie_manager_stop_flag(GtaMovieManager *,const _Atomic bool *);
 /* Stop decoder workers after the GPU and engine threads have stopped. */

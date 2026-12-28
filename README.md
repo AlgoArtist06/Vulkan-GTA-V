@@ -2,9 +2,10 @@
 
 An unofficial native Android port of GTA V using Vulkan.
 
-Current release: 1.0.5.
-The game runs on the phone.
-The desktop installers only prepare the files and install them on the phone over USB.
+Current release: 1.0.6.
+You install one APK on the phone and open it.
+The app then downloads the game files and starts the game.
+You do not need a computer.
 
 ## Phone requirements
 
@@ -14,9 +15,9 @@ The desktop installers only prepare the files and install them on the phone over
 | CPU | 64-bit Snapdragon (ARMv8.2 or later) | Snapdragon 8 Gen 3 |
 | GPU | Adreno with Vulkan 1.3 | Adreno 750 |
 | RAM | 8 GB | 12 GB |
-| Free storage | 22 GB | 25 GB |
+| Free storage | 24 GB | 26 GB |
 
-The installer checks the Android version, CPU type, Vulkan support, and free storage before it copies anything.
+The app checks the free storage before it downloads anything.
 The GPU must support Vulkan 1.3, BC texture compression, and the Vulkan extensions `VK_EXT_custom_border_color` and `VK_EXT_robustness2`.
 Many Mali GPUs do not support BC textures, so the game does not start on them.
 
@@ -53,56 +54,50 @@ Chips older than the Snapdragon 845 are not supported, because their CPUs are ol
 Phones with less than 8 GB of RAM are not supported on any chip.
 The game uses about 6 GB of RAM, so on 8 GB phones Android can close it when other apps need memory.
 
-## Downloads
+## Download and install
 
-Download and extract the installer for your computer from [the 1.0.5 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v1.0.5).
+1. Check that your phone meets the [requirements](#phone-requirements), and connect it to Wi-Fi.
+2. On the phone, download [GTA-V.apk](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.6/GTA-V.apk) (about 1.4 GB) from [the 1.0.6 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v1.0.6).
+3. Open the APK and install it. Android asks once if your browser or file manager may install apps.
+4. Open GTA V. The app downloads the 21.2 GB of game files. The bottom of the loading screen shows the progress, the speed and the time left.
+5. Keep the app open until the game starts. If you close it or lose the connection, the download continues where it stopped.
 
-| Computer | Installer | Run after extraction |
-| --- | --- | --- |
-| Windows x64 | [Windows ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA-V-Installer-windows.zip) | GTA-V-Installer.exe |
-| macOS 12 or later, Intel or Apple silicon | [macOS ZIP](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA-V-Installer-macOS.zip) | GTA V Installer.app |
-| Linux x64 with a desktop browser | [Linux tar.gz](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA-V-Installer-linux.tar.gz) | ./GTA-V-Installer |
+**To update from an earlier release, install the new APK over the old app.**
+Do not uninstall the old app first, because that deletes your saves and the game files.
+Game files that an earlier desktop installer copied to the phone are used as they are and are not downloaded again.
 
-The installer opens in your browser.
-It downloads [GTA-V.apk](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA-V.apk) and the [native menu patches](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA-V-native-patches.zip), checks your asset files, installs the APK, and copies the game data to the phone through Android Debug Bridge (ADB).
-You do not need the Android SDK or a compiler.
+[INSTALL.md](INSTALL.md) has the details and explains every error message.
 
-The installers are not signed with a paid certificate, and the macOS app is not notarized.
-[INSTALL.md](INSTALL.md) explains how to open them.
+### Why the APK is about 1.4 GB
 
-## Assets
+Release 1.0.5 was 80 MB.
+The new APK also contains the 37 programmes and adverts that play on the TVs in the game, which are 1.33 GB of video.
+The torrent of the game files does not contain them, so the TVs stayed black after a normal installation.
+The game plays the clips directly from the installed APK, so they are not stored twice.
 
-Game assets are not included in this repository.
-You need GTA5Webport.zip (21,193,445,535 bytes).
-The installer reads the ZIP directly, so you do not need to extract it.
+| Part of the APK | Size |
+| --- | --- |
+| TV clips | 1.33 GB |
+| Game engine, renderer, loading screens and downloader | 88 MB |
+
+## Game files
+
+This repository does not contain game assets.
+The app downloads GTA5Webport.zip (21,193,445,535 bytes) with BitTorrent and checks it against the checksums in the torrent.
+The game reads its data directly from this file, so there is no second, unpacked copy.
+
+BitTorrent also sends parts of the file to other people while you download, and they can see your IP address.
+The download only works while at least one seeder is online.
+
+You can also get the same file on a computer, for example to build the APK yourself:
 
 - [Download the torrent file](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA5Webport-base.torrent).
-- Or paste this magnet link into your torrent client ([also available as text](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA5Webport-base.magnet.txt)):
+- Or paste [this magnet link](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/GTA5Webport-base.magnet.txt) into your torrent client.
 
-```text
-magnet:?xt=urn:btih:57a4193cc3d3f069ce436fcda040ed4c705b76c7&dn=GTA5Webport.zip&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://open.stealth.si:80/announce&tr=udp://tracker.torrent.eu.org:451/announce&tr=udp://open.demonii.com:1337/announce&tr=udp://exodus.desync.com:6969/announce&tr=http://tracker2.dler.org:80/announce&tr=http://tracker.dler.com:6969/announce
-```
-
-The download only works while at least one seeder is online.
 Please keep seeding after your download finishes.
-
-The installer applies the native menu patches and checks all 12,430 required files (21,089,470,607 bytes) against the release manifest.
-An extracted folder that contains `data/` and `shaders/` also works.
 
 Use only content you have the right to use.
 This project's license does not give you any rights to the game or its assets.
-
-## Install
-
-1. Check that your phone meets the [requirements](#phone-requirements).
-2. Enable Developer options and USB debugging. Connect a USB data cable, unlock the phone, and accept the USB debugging prompt.
-3. Open the installer. Click **Set up USB tools** if needed, then **Refresh phones**, and select your phone.
-4. Paste the path to GTA5Webport.zip or the asset folder. Click **Prepare and install**. Keep the phone connected until the installer says the installation is verified.
-5. Click **Open GTA V on phone**.
-
-The installer updates the app without uninstalling it, so your saves are kept.
-If a transfer stops, reconnect and run setup again; files that are already correct are not copied again.
-See [INSTALL.md](INSTALL.md) for details and offline setup.
 
 ## Controls
 
@@ -117,13 +112,14 @@ The touch controls hide when you use the controller and come back when you touch
 ## Known limitations
 
 - The game has been tested on only two phones. Other phones and GPU drivers may have problems.
-- The Windows and Linux installers have not been tested on real Windows or Linux machines yet.
+- The download on the phone has been tested on one phone, a Galaxy S24.
+- The game's text files are older than its scripts. This project supplies the missing texts in English, also when the game runs in another language. A text that is still missing stays empty.
 - Some gameplay and graphics bugs remain.
 - The APK uses a development package name (`com.algoartist.gta5native.dev`) and debug signing.
 
 ## Source
 
-This repository contains the Android app, the native C host, the Rust Vulkan renderer, the input and platform services, and the desktop installer.
+This repository contains the Android app, the native C host, the Rust Vulkan renderer, the input and platform services, and the desktop installer of earlier releases.
 It does not contain game assets, game-engine code, or signing keys.
 
 You can build the complete APK yourself from this repository and your own copy of the game files.
@@ -134,14 +130,11 @@ Do not commit or share them.
 The build runs on a macOS or Linux computer (Windows through WSL), not on the phone.
 [SETUP.md](SETUP.md) is a step-by-step guide from `game.wasm` to a running APK.
 
-Players who do not want to build can use the release APK through the installer.
+Players who do not want to build can use the release APK.
 
-To build the installer, install [Go 1.23 or later](https://go.dev/) and run:
-
-```sh
-cd installer
-go build -trimpath -o GTA-V-Installer .
-```
+The `installer/` folder holds the desktop installer of releases 1.0.0 to 1.0.5.
+Release 1.0.6 does not need it.
+The app still uses its list of game files, `installer/manifest.json`.
 
 ## License
 

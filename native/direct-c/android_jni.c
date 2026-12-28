@@ -1,6 +1,8 @@
 /* Java owns opaque IDs; no stale Java value is dereferenced as a pointer. */
 #include "native_host.h"
+#include "movie_decoder.h"
 #include <jni.h>
+#include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <pthread.h>
@@ -21,8 +23,10 @@ static GtaNativeSession *lookup(jlong id) {
 #define JNI_NAME(name) Java_com_algoartist_gta5native_NativeBridge_##name
 
 JNIEXPORT jlong JNICALL JNI_NAME(create)(JNIEnv *env, jclass cls,
-                                        jstring assets, jstring saves) {
+                                        jstring assets, jstring saves, jobject apk) {
   (void)cls;
+  /* The reference keeps the manager valid; the engine runs once in a process. */
+  gta_movie_assets(AAssetManager_fromJava(env,(*env)->NewGlobalRef(env,apk)));
   if (!assets || !saves) return 0;
   const char *asset_path = (*env)->GetStringUTFChars(env, assets, NULL);
   if (!asset_path) return 0;

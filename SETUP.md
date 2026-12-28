@@ -13,7 +13,7 @@ Part 5 shows each build step as manual commands, for readers who want to see or 
 
 The repository contains no game code and no game assets.
 The build uses only the game files that you supply.
-These are the same GTA5Webport.zip or extracted folder that the installer reads.
+This is GTA5Webport.zip, or the folder you extracted from it. The [README](README.md#game-files) links the torrent.
 From that copy, the build reads two things:
 
 - `game.wasm`, with SHA-256 `11ca8d2c04c5e843d18ff4aea4899d72c86973c6b031df334e67c446b2ae83e0` (63,201,802 bytes).
@@ -99,7 +99,7 @@ Gradle and the Android Gradle plugin are downloaded on the first run.
    Use `--out PATH` to put the build folder somewhere other than `out/`.
 
 3. Wait for the line that starts with `Done.`
-   The script prints each of its 12 steps and how long each took.
+   The script prints each of its 14 steps and how long each took.
    If it stops, it prints one line that names the problem.
    Fix the problem and run the same command again.
    Finished steps are not repeated.
@@ -131,23 +131,18 @@ Keep the same key for later builds, so that each build can update the last one.
    This deletes the game data and the saves on the phone.
    Skip this step if the app is not installed or if it is your own earlier build.
 
-3. Open the installer, as described in [INSTALL.md](INSTALL.md).
-   Paste the path to your game files.
-   Under **Optional local file paths**, enter the full path to `out/GTA-V.apk` in **GTA-V.apk path**.
-   Click **Prepare and install**.
-   The installer logs that it installs your own build.
-   Then it installs the APK and copies the game data to the phone.
-   Keep the phone connected until the installer says the installation is verified.
+3. Install the APK:
 
-4. Click **Open GTA V on phone**, or tap the GTA V icon on the phone.
-   The first start compiles shaders and takes longer than later starts.
+   ```sh
+   adb install -r out/GTA-V.apk
+   ```
 
-To install a later build of your own, run the installer again with the same APK path.
-Or, if the game data is already on the phone, install only the APK:
+4. Tap the GTA V icon on the phone.
+   At its first start, the app downloads the game files, as described in [INSTALL.md](INSTALL.md).
+   The first start also compiles shaders and takes longer than later starts.
 
-```sh
-adb install -r out/GTA-V.apk
-```
+To install a later build of your own, run the same `adb install -r` command again.
+The game files and the saves stay on the phone.
 
 If the game does not start, save the log and attach it to an issue:
 
@@ -157,7 +152,7 @@ adb logcat -d > gta-log.txt
 
 ## Part 5: The build step by step
 
-`native/build_apk.py` runs these 12 steps in this order.
+`native/build_apk.py` runs these 14 steps in this order.
 The commands below do the same by hand.
 They use these shell variables:
 
@@ -350,7 +345,23 @@ Copy `title/art/*.webp`, `logo.png`, and `spinner.png` from `out/input/title/` t
 Android cannot load the WOFF font, so the script converts `chalet.woff` to `chalet.ttf`.
 The font tables stay the same; only the file container changes.
 
-### Step 12: Package and sign GTA-V.apk
+### Step 12: Fetch the files the app installs the game with
+
+Copy `installer/manifest.json` to `out/title-assets/installer/`.
+Download `GTA5Webport-base.torrent` and `GTA-V-native-patches.zip` from release 1.0.5 into the same folder.
+The script checks both against the SHA-256 values in `native/build_apk.py`.
+
+At its first start, the app downloads the game files with this torrent, unless they are already on the phone.
+The engine reads the game data straight out of the downloaded archive, so the phone needs about 22 GB of free storage.
+
+### Step 13: Stage the TV clips
+
+The TVs in the game play 37 AV1 clips that the torrent of the game files does not contain.
+Pass `--movies FOLDER` with your `<name>.mp4` files; `native/direct-c/movie_names.h` lists the names.
+The script copies them to `out/title-assets/movies/`, and Gradle stores them uncompressed in the APK.
+Without `--movies`, the APK is about 1.3 GB smaller and the TVs stay black.
+
+### Step 14: Package and sign GTA-V.apk
 
 ```sh
 ANDROID_HOME=$SDK sh native/direct-android/gradlew -p native/direct-android --no-daemon :app:assembleRelease \

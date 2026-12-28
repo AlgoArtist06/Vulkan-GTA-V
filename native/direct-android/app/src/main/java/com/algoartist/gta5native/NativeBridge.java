@@ -1,5 +1,6 @@
 package com.algoartist.gta5native;
 
+import android.content.res.AssetManager;
 import android.view.Surface;
 
 import java.util.HashMap;
@@ -54,7 +55,7 @@ public final class NativeBridge {
 
     private NativeBridge() {}
 
-    public static native long create(String assetsRoot, String savesRoot);
+    public static native long create(String assetsRoot, String savesRoot, AssetManager apk);
 
     public static native int boot(long handle);
 

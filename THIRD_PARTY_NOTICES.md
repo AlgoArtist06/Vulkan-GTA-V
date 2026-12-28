@@ -7,6 +7,10 @@ The MIT license at the repository root covers project-authored source only. Exis
 | Go 1.23.4 runtime and standard library, used by the desktop installers | BSD-style Go license | third-party-licenses/Go/LICENSE |
 | Rust standard library and its dependencies | MIT / Apache-2.0 and component-specific terms | third-party-licenses/Rust/COPYRIGHT-library.html and licenses/ |
 | WABT wasm2c runtime support, included in native/direct-c/support/runtime | Apache-2.0 | third-party-licenses/WABT/LICENSE |
+| libtorrent4j 2.1.0-39, the BitTorrent client of the Android app | MIT | third-party-licenses/libtorrent4j-2.1.0-39/LICENSE.md |
+| libtorrent 2.1.0, included in libtorrent4j | BSD-3-Clause and component-specific terms | third-party-licenses/libtorrent-2.1.0/LICENSE |
+| Boost, included in libtorrent4j | BSL-1.0 | third-party-licenses/Boost/LICENSE_1_0.txt |
+| OpenSSL 3.5.5, included in libtorrent4j | Apache-2.0 | third-party-licenses/OpenSSL/LICENSE.txt |
 
 This repository does not include the generated game-engine code or game assets. Their presence in the APK does not place them under this repository's MIT license. GTA V names, artwork, music, and other content remain subject to their owners' rights. No affiliation or endorsement is implied.
 

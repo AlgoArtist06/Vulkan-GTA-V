@@ -1,85 +1,61 @@
 # Installing GTA V
 
+You need only the phone.
+A computer is not necessary.
+
 ## Before you start
 
 You need:
 
-- A Windows x64, macOS 12 or later (Intel or Apple silicon), or Linux x64 computer with a web browser.
-- A USB data cable.
-- A phone that meets the [phone requirements](README.md#phone-requirements). The installer counts files that are already on the phone when it checks free storage.
-- GTA5Webport.zip, downloaded with the torrent or magnet link in the [README](README.md#assets). Do not extract it; the installer reads the ZIP directly.
+- A phone that meets the [phone requirements](README.md#phone-requirements).
+- About 24 GB of free storage. The game files need 21.9 GB. Android also needs room for the APK twice while it installs it.
+- A Wi-Fi connection. The download is 21.2 GB. The app does not check the type of connection, so turn off mobile data if you have a data limit.
+- A charger and some time. The download took about 2.5 hours in our test at 3 to 5 MB/s.
 
 The game has been tested on only two phones: a Samsung Galaxy S24 and one phone with a Snapdragon chip older than the 8 Gen 1.
 There is no iOS or desktop version of the game.
 
-## Open the installer
+## Install the APK
 
-- **Windows:** extract GTA-V-Installer-windows.zip and double-click GTA-V-Installer.exe. Windows can show an "unknown publisher" warning because the program has no paid signing certificate. Click **More info**, then **Run anyway**. Some phones also need the manufacturer's Android USB driver.
-- **macOS:** extract GTA-V-Installer-macOS.zip and open GTA V Installer.app. The app is not notarized. If macOS blocks it, try to open it once, then go to **System Settings > Privacy & Security** and click **Open Anyway** for this app. Do not turn off macOS security globally.
-- **Linux:** extract the tar.gz and run `./GTA-V-Installer` from a terminal as your normal user. If needed, run `chmod +x GTA-V-Installer` first. If ADB reports "insufficient permissions", set up your distribution's Android udev rules.
+1. On the phone, open [the 1.0.6 release page](https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/tag/v1.0.6) and download `GTA-V.apk`.
+2. Open the downloaded file. Android asks if your browser or file manager may install unknown apps. Allow it, and go back.
+3. Tap **Install**. This can take a minute, because the APK is about 1.4 GB. The [README](README.md#why-the-apk-is-about-14-gb) explains the size.
+4. You can now delete the downloaded APK file to free 1.4 GB.
 
-The installer opens a page at 127.0.0.1, which is only on your own computer.
-If the browser does not open, copy the address that the program prints.
-The `--no-browser` option prints the address without opening a browser.
-Click **Quit installer** when you are done.
+If you have a computer with ADB, you can also run `adb install -r GTA-V.apk`.
 
-## Connect your phone
+## First start
 
-1. On the phone, enable Developer options, then enable USB debugging.
-2. Connect the USB cable, unlock the phone, and accept the USB debugging prompt. Some manufacturers also have a separate "install via USB" setting.
-3. In the installer, click **Set up USB tools** if ADB is missing. This downloads Android Platform Tools from Google. You can also enter the path to your own ADB under **Optional local file paths**.
-4. Click **Refresh phones** and select your phone. A phone that shows as unauthorized or offline cannot be used.
+1. Open GTA V.
+2. The app checks the free storage and starts the download. The green line at the bottom shows the progress, with the speed and the time left.
+3. Keep the app open and the phone connected to the charger.
+4. When the download is complete, the app installs the game files and starts the game.
 
-Installing ADB does not install Windows USB drivers or Linux USB permission rules.
-You must set those up separately if your system needs them.
+You can close the app during the download.
+When you open it again, it checks the part that is already there and continues.
+Pieces that are damaged are downloaded again.
 
-## Prepare and install
-
-Paste the full path to GTA5Webport.zip in the assets field.
-Paths in quotes, as copied from Windows Explorer, are accepted.
-You can also use an extracted folder that contains `data/` and `shaders/`.
-
-Click **Prepare and install**.
-The installer downloads the APK and the native menu patches from this release and checks their SHA-256 checksums.
-It applies the patches, checks every required asset file, and checks the phone's free storage.
-Then it updates the app with `adb install -r` and copies the missing or changed files to:
+The app stores the game files in this folder:
 
 ```text
-/sdcard/Android/obb/com.algoartist.gta5native.dev/data/
-/sdcard/Android/obb/com.algoartist.gta5native.dev/shaders/
+/sdcard/Android/obb/com.algoartist.gta5native.dev/
 ```
 
-After the copy, the installer checks the checksum of every file on the phone.
-Keep the phone connected until **Installation verified** appears.
-Then click **Open GTA V on phone**.
+## Update from an earlier release
 
-## Offline setup and cache
+Install the new APK over the old app.
+Do not uninstall the old app first: Android then deletes your saves and the game files.
 
-The installer downloads GTA-V.apk and GTA-V-native-patches.zip from the v1.0.5 GitHub release.
-Their SHA-256 checksums are built into the installer.
-Android Platform Tools comes from Google's current download, which is not pinned to one version.
+If a desktop installer copied the game files to the phone, the app uses them and does not download them again.
+You do not need the desktop installer any more.
 
-To install without GitHub access, put the APK and the patches in the cache folder below before you start, and enter the path to an existing ADB.
-You must already have the assets.
+## If something stops
 
-| OS | Default cache folder |
-| --- | --- |
-| Windows | %LocalAppData%/Vulkan-GTA-V/1.0.5/ |
-| macOS | ~/Library/Caches/Vulkan-GTA-V/1.0.5/ |
-| Linux | ~/.cache/Vulkan-GTA-V/1.0.5/ (or $XDG_CACHE_HOME/Vulkan-GTA-V/1.0.5/) |
+- **Not enough free storage:** the message says how much is missing. Free that much space, then tap **Retry**. Do not delete the game folder or your saves.
+- **The download does not start or is very slow:** check the Wi-Fi connection. The download needs at least one person who shares the file. Leave the app open, or try again later. Some networks block BitTorrent.
+- **"The game files belong to an earlier installation":** install the same APK again over the app. This repairs the access to the files.
+- **"App not installed":** there is not enough free storage for the APK, or another copy of the app with a different signature is installed. Back up your saves before you remove that copy.
+- **The game closes after the loading screen:** the GPU driver probably has no Vulkan 1.3. See [Supported chips](README.md#supported-chips).
+- **Something else:** [open an issue](https://github.com/AlgoArtist06/Vulkan-GTA-V/issues) with your phone model, the Android version and the error text. Remove personal information first.
 
-The `--cache` option sets a different cache folder.
-The installer checks cached files before it uses them.
-It never uploads your assets or seeds the torrent.
-
-## If setup stops
-
-- **Asset checksum error or missing file:** check the download in your torrent client and make sure you selected the correct ZIP or folder. The installer stops before it changes anything on the phone.
-- **USB disconnected:** reconnect, accept the debugging prompt, click **Refresh phones**, and try again. Files that are already correct are kept; damaged or incomplete files are copied again.
-- **Not enough storage:** free some space without deleting your saves, then try again.
-- **Signature mismatch:** another copy of the app with a different signature is installed. The installer stops and does not remove it. Back up your saves before you decide how to resolve it.
-- **The game fails after setup:** open an issue with your phone model, Android version, and the error you see. Remove personal information first.
-
-The installer never uninstalls the app or clears its data.
-An update still replaces the app, so keep your own backup of important saves.
-Do not delete the app's save folders to fix a transfer problem.
+Keep your own backup of important saves.

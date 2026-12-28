@@ -4,6 +4,9 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -13,8 +16,13 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Direct native Android shell. It owns the session handle and Surface
@@ -28,6 +36,8 @@ public final class MainActivity extends Activity {
     private final ExecutorService startupExecutor = Executors.newSingleThreadExecutor();
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
     private final Object lifecycleLock = new Object();
+    /** The Retry button of a failed installation. */
+    private final Semaphore retry = new Semaphore(0);
     private volatile long nativeHandle;
     private volatile boolean destroyed;
     /** The engine ended its own session ("Exit Game", or the end of a command-line benchmark). */
@@ -109,17 +119,70 @@ public final class MainActivity extends Activity {
         root.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         // Cover the desktop startup instructions from the first frame.
         selectedStartMode = getIntent().getIntExtra("restartMode", 0);
-        title = new TitleScreen(this, mode -> {
-            selectedStartMode = mode;
-            withHandle(handle -> NativeBridge.startMode(handle, mode));
+        title = new TitleScreen(this, new TitleScreen.Listener() {
+            @Override public void startMode(int mode) {
+                selectedStartMode = mode;
+                withHandle(handle -> NativeBridge.startMode(handle, mode));
+            }
+
+            @Override public void retryInstall() { retry.release(); }
         });
         root.addView(title, new FrameLayout.LayoutParams(-1, -1));
         title.begin();
         setContentView(root);
 
-        startupExecutor.execute(this::createAndBoot);
+        startupExecutor.execute(this::installAndBoot);
         statusHandler.post(statusPoll);
         statusHandler.post(loadingPoll);
+    }
+
+    /** Downloads and installs the game files that are missing, until that succeeds, then starts the game. */
+    private void installAndBoot() {
+        GameInstaller.Storage storage = new GameInstaller.Storage() {
+            @Override public long free(File directory) { return new StatFs(directory.getPath()).getAvailableBytes(); }
+
+            @Override public long allocated(File file) {
+                try {
+                    return Os.stat(file.getPath()).st_blocks * 512;
+                } catch (ErrnoException error) {
+                    return 0;
+                }
+            }
+        };
+        File root = new File(OBB_ROOT);
+        getObbDir(); // Android creates the folder: the app may not.
+        try {
+            while (true) {
+                try {
+                    GameInstaller.install(root, new String(asset("manifest.json"), StandardCharsets.UTF_8),
+                            asset("GTA-V-native-patches.zip"), asset("GTA5Webport-base.torrent"), storage,
+                            (pct, label) -> runOnUiThread(() -> title.install(pct, label)));
+                    break;
+                } catch (IOException error) {
+                    android.util.Log.w("GtaInstaller", "installation failed", error);
+                    runOnUiThread(() -> title.installFailed(error.getMessage()));
+                    retry.drainPermits();
+                    // Without a tap: goes on by itself as soon as there is room, and after 15 s for any other error.
+                    for (int seconds = 0; !retry.tryAcquire(1, TimeUnit.SECONDS); seconds++) {
+                        if (error instanceof GameInstaller.NoSpaceException full ? storage.free(root) >= full.needed : seconds >= 15) break;
+                    }
+                }
+            }
+        } catch (InterruptedException closed) {
+            return;
+        } catch (Throwable error) {
+            android.util.Log.e("GtaInstaller", "installation failed", error);
+            postStartupFailure("The installation failed: " + error);
+            return;
+        }
+        runOnUiThread(title::installed);
+        createAndBoot();
+    }
+
+    private byte[] asset(String name) throws IOException {
+        try (InputStream in = getAssets().open("installer/" + name)) {
+            return GameInstaller.readAll(in);
+        }
     }
 
     private void createAndBoot() {
@@ -132,7 +195,7 @@ public final class MainActivity extends Activity {
         // Shader assets are expected beside data at OBB_ROOT/shaders. The
         // native renderer resolves that sibling from the supplied asset root.
         long handle = NativeBridge.create(assetsRoot.getAbsolutePath(),
-                saveRoot.getAbsolutePath());
+                saveRoot.getAbsolutePath(), getAssets());
         if (handle == 0L) {
             postStartupFailure("native session creation failed");
             return;
