@@ -1145,7 +1145,7 @@ static uint64_t gta_native_dispatch_root(GtaNativeThread *thread,
         (size_t)args[2], session->shader_root);
 #ifdef __ANDROID__
     if(result==0) {
-      GtaMovieManager *movies=gta_movie_manager_create(&session->memory,session->assets_root);
+      GtaMovieManager *movies=gta_movie_manager_create(&session->memory);
       if(movies) {
         gta_movie_manager_stop_flag(movies,&session->stop_requested);
         atomic_store_explicit(&session->movies,movies,memory_order_release);

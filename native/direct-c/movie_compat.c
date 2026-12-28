@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #define MOVIE_TABLE 28366640u
 #define MOVIE_COUNT 28366648u
@@ -33,7 +33,6 @@ typedef struct { GtaMovieManager *manager;unsigned slot; } MovieNotifyRef;
 struct GtaMovieManager {
   wasm_rt_shared_memory_t *memory;
   pthread_mutex_t mutex;
-  char *assets_root;
   uint32_t generation;
   int suspended;
   Movie slots[MOVIE_LIMIT];
@@ -91,12 +90,11 @@ static int movie_name(GtaMovieManager *m,uint64_t p,char out[64]) {
   return 0;
 }
 
-GtaMovieManager *gta_movie_manager_create(wasm_rt_shared_memory_t *memory,const char *root) {
-  if(!memory||!root||strlen(root)>3500)return NULL;
+GtaMovieManager *gta_movie_manager_create(wasm_rt_shared_memory_t *memory) {
+  if(!memory)return NULL;
   GtaMovieManager *m=calloc(1,sizeof(*m));if(!m)return NULL;
-  m->assets_root=malloc(strlen(root)+1);if(!m->assets_root){free(m);return NULL;}
-  strcpy(m->assets_root,root);m->memory=memory;
-  if(pthread_mutex_init(&m->mutex,NULL)){free(m->assets_root);free(m);return NULL;}
+  m->memory=memory;
+  if(pthread_mutex_init(&m->mutex,NULL)){free(m);return NULL;}
   for(unsigned i=0;i<MOVIE_LIMIT;i++)m->notify[i]=(MovieNotifyRef){m,i};
   return m;
 }
@@ -105,7 +103,7 @@ void gta_movie_manager_destroy(GtaMovieManager *m) {
   /* Engine and GPU workers are already stopped. Guest allocations disappear
    * with their whole heap; only independent platform workers need joining. */
   for(unsigned i=0;i<MOVIE_LIMIT;i++)if(m->slots[i].decoder)gta_movie_decoder_close(m->slots[i].decoder);
-  pthread_mutex_destroy(&m->mutex);free(m->assets_root);free(m);
+  pthread_mutex_destroy(&m->mutex);free(m);
 }
 void gta_movie_manager_stop_flag(GtaMovieManager *m,const _Atomic bool *flag) {if(m)m->stop_requested=flag;}
 void gta_movie_manager_suspend(GtaMovieManager *m,int suspended) {
@@ -170,9 +168,10 @@ static void decoded_progress(void *context,GtaMovieDecoder *decoder) {
 
 static uint32_t open_movie(GtaMovieManager *m,w2c_gta5__native *instance,uint64_t name_pointer) {
   if(stopped(m))return 0;
-  char name[64],path[4096];if(!movie_name(m,name_pointer,name))return 0;
-  int n=snprintf(path,sizeof(path),"%s/../_movie/av1/%s.mp4",m->assets_root,name);
-  struct stat file;if(n<0||(size_t)n>=sizeof(path)||stat(path,&file)||!S_ISREG(file.st_mode)||file.st_size<=0)return 0;
+  char name[64],asset[80];if(!movie_name(m,name_pointer,name))return 0;
+  snprintf(asset,sizeof(asset),"movies/%s.mp4",name);
+  int64_t start,length;int fd=gta_movie_source(asset,&start,&length);if(fd<0)return 0;
+  close(fd);
   uint32_t hash=w2c_gta5__native_f2740(instance,name_pointer,0);if(!hash)return 0;
   pthread_mutex_lock(&m->mutex);
   Movie *entry=find(m,hash);
@@ -195,7 +194,7 @@ static uint32_t open_movie(GtaMovieManager *m,w2c_gta5__native *instance,uint64_
   if(++m->generation==0)++m->generation;
   *entry=(Movie){.hash=hash,.generation=m->generation,.movie=movie};
   pthread_mutex_unlock(&m->mutex);
-  GtaMovieDecoder *decoder=gta_movie_decoder_open(path);
+  GtaMovieDecoder *decoder=gta_movie_decoder_open(asset);
   if(decoder)gta_movie_decoder_volume(decoder,0,0);
   pthread_mutex_lock(&m->mutex);entry->decoder=decoder;pthread_mutex_unlock(&m->mutex);
   if(!decoder){close_movie(m,instance,hash);return 0;}

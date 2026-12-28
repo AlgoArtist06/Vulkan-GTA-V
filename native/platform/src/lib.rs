@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+mod archive;
+
 /// Open asset files kept for reuse; the kernel page cache holds their data.
 pub const MAX_OPEN_FILES: usize = 256;
+/// The downloaded game archive, beside the asset root. The app downloads it under this name.
+pub const ARCHIVE_NAME: &str = "GTA5Webport.zip";
 pub const USERDATA_PAGE_AVAILABLE: i32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,7 +675,9 @@ pub struct AssetStore {
     root_canonical: PathBuf,
     manifest: Manifest,
     file_ids: HashMap<String, usize>,
-    open: HashMap<usize, File>,
+    /// Each open file and where its bytes start: 0 for a file of its own, else its place in the archive.
+    open: HashMap<usize, (File, u64)>,
+    archive: Option<HashMap<String, archive::Entry>>,
     disk_bytes: u64,
 }
 
@@ -696,6 +702,7 @@ impl AssetStore {
             manifest,
             file_ids,
             open: HashMap::new(),
+            archive: None,
             disk_bytes: 0,
         })
     }
@@ -750,8 +757,8 @@ impl AssetStore {
             return Ok(0);
         }
         let wanted = (declared_size - offset).min(destination.len() as u64) as usize;
-        let handle = self.open_file(file_id)?;
-        if let Err(error) = handle.read_exact_at(&mut destination[..wanted], offset) {
+        let (handle, start) = self.open_file(file_id)?;
+        if let Err(error) = handle.read_exact_at(&mut destination[..wanted], start + offset) {
             if error.kind() == std::io::ErrorKind::UnexpectedEof {
                 return Err(PlatformError::AssetShorterThanManifest(self.manifest.files[file_id].path.clone()));
             }
@@ -761,16 +768,36 @@ impl AssetStore {
         Ok(wanted)
     }
 
-    fn open_file(&mut self, file_id: usize) -> Result<&File, PlatformError> {
+    fn open_file(&mut self, file_id: usize) -> Result<&(File, u64), PlatformError> {
         if !self.open.contains_key(&file_id) {
             // ponytail: closes every handle at the limit; an LRU if reopening shows up in profiles.
             if self.open.len() >= MAX_OPEN_FILES {
                 self.open.clear();
             }
-            let path = self.safe_asset_path(&self.manifest.files[file_id].path)?;
-            self.open.insert(file_id, File::open(path).map_err(io_error)?);
+            let opened = match self.safe_asset_path(&self.manifest.files[file_id].path) {
+                Ok(path) => (File::open(path).map_err(io_error)?, 0),
+                Err(PlatformError::UnknownAsset(path)) => self.open_archived(&path, self.manifest.files[file_id].size)?,
+                Err(error) => return Err(error),
+            };
+            self.open.insert(file_id, opened);
         }
         Ok(&self.open[&file_id])
+    }
+
+    /// A file of its own (a patched one) wins; the rest is read from the archive the app downloaded.
+    fn open_archived(&mut self, path: &str, size: u64) -> Result<(File, u64), PlatformError> {
+        let file = self.root.with_file_name(ARCHIVE_NAME);
+        if !file.is_file() {
+            return Err(PlatformError::UnknownAsset(path.to_owned()));
+        }
+        if self.archive.is_none() {
+            self.archive = Some(archive::index(&file).map_err(io_error)?);
+        }
+        match self.archive.as_ref().and_then(|entries| entries.get(path)) {
+            Some(entry) if entry.size == size => archive::open(&file, *entry).map_err(io_error),
+            Some(_) => Err(PlatformError::AssetShorterThanManifest(path.to_owned())),
+            None => Err(PlatformError::UnknownAsset(path.to_owned())),
+        }
     }
 
     fn safe_asset_path(&self, path: &str) -> Result<PathBuf, PlatformError> {

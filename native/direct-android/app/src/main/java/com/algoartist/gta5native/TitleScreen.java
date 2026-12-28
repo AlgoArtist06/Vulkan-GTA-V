@@ -1,5 +1,6 @@
 package com.algoartist.gta5native;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -36,6 +37,7 @@ final class TitleScreen extends View {
     interface Listener {
         /** 1 = Story Mode, 2 = Sandbox Mode on the GTA V map, 3 = Sandbox Mode on env_test. */
         void startMode(int mode);
+        void retryInstall();
     }
 
     private static final class Def {
@@ -152,6 +154,11 @@ final class TitleScreen extends View {
     private long dataBytes, worldBase = -1, lastActivity = SystemClock.uptimeMillis(), stallLogged;
     private String label = "Starting...", lastLabel = "";
     private int labelColor = 0xffffffff;
+
+    // the installation before the game starts, and an error that ended the loading
+    private boolean installing, failed;
+    private RectF retryHit;
+    private boolean retryShown;
 
     TitleScreen(Context context, Listener listener) {
         super(context);
@@ -310,7 +317,9 @@ final class TitleScreen extends View {
         text.setFontFeatureSettings("tnum");
         float pctWidth = text.measureText(pct);
         text.setFontFeatureSettings(null);
-        float progressWidth = 12 + text.measureText(label) + 15 + pctWidth + 24;
+        float progressWidth = 12 + text.measureText(label) + (failed ? 0 : 15 + pctWidth + 24);
+        float retryWidth = text.measureText("Retry") + 24;
+        if (retryShown) modesWidth += retryWidth;
         float x = 1184 - (modesWidth + 3 + progressWidth), top = 642;
 
         bar(canvas, x, top, modesWidth);
@@ -328,9 +337,19 @@ final class TitleScreen extends View {
             cx += 8;
         }
 
+        retryHit = null;
+        if (retryShown) {
+            fill.setColor(0xffffffff);
+            rect.set(cx, top + 2, cx + retryWidth, top + 22);
+            canvas.drawRoundRect(rect, 2.4f, 2.4f, fill);
+            label(canvas, "Retry", cx + 12, top, 0xff000000, false);
+            retryHit = new RectF(cx - 30, top - 30, cx + retryWidth + 30, top + 54);
+        }
+
         float px = x + modesWidth + 3;
         bar(canvas, px, top, progressWidth);
         px = label(canvas, label, px + 6, top, labelColor, true) + 15;
+        if (failed) return;
         text.setFontFeatureSettings("tnum");
         px = label(canvas, pct, px, top, 0xffffffff, false);
         text.setFontFeatureSettings(null);
@@ -429,10 +448,11 @@ final class TitleScreen extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (!waitingChoice) return true;
+        if (!waitingChoice && !retryShown) return true;
         if (event.getActionMasked() != MotionEvent.ACTION_UP) return true;
         float width = getWidth(), height = getHeight(), s = Math.min(width / 1280f, height / 720f);
         float x = (event.getX() - (width - 1280 * s) / 2) / s, y = (event.getY() - (height - 720 * s) / 2) / s;
+        if (retryHit != null && retryHit.contains(x, y)) retry();
         for (int act = 0; act < ACTS.length; act++) {
             if (hit[act] != null && !startCommitted && hit[act].contains(x, y)) { act(act); break; }
         }
@@ -441,6 +461,11 @@ final class TitleScreen extends View {
 
     /** The page's keydown handler: a key of a visible button acts on it and does not reach the game. */
     boolean onKey(KeyEvent event) {
+        int pressed = event.getKeyCode();
+        if (retryShown && (pressed == KeyEvent.KEYCODE_ENTER || pressed == KeyEvent.KEYCODE_BUTTON_A)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) retry();
+            return true;
+        }
         if (!started || !waitingChoice || startCommitted || loadingGone || event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()) return false;
         for (int act = 0; act < ACTS.length; act++) {
             if (hidden(act)) continue;
@@ -502,13 +527,41 @@ final class TitleScreen extends View {
     }
 
     void error(String message) {
+        failed = true;
         label = message;
         labelColor = 0xffee6666;
         invalidate();
     }
 
+    /** One step of the installation. The green line shows its real progress; the game's loading starts it again. */
+    void install(double pct, String value) {
+        installing = true;
+        failed = retryShown = false;
+        shown = target = pct;
+        label = value;
+        labelColor = 0xffffffff;
+        invalidate();
+    }
+
+    void installFailed(String message) {
+        error(message);
+        retryShown = true;
+    }
+
+    void installed() {
+        if (installing) install(0, "Starting...");
+        installing = false;
+        lastActivity = SystemClock.uptimeMillis();
+    }
+
+    private void retry() {
+        install(shown, "Trying again");
+        listener.retryInstall();
+    }
+
     private void progressTick() {
         if (loadingGone) return;
+        if (installing || failed) { handler.postDelayed(this::progressTick, 50); return; }
         if (worldBase >= 0 && !ready) target = Math.max(target, 72 + 26 * Math.min(1, (dataBytes - worldBase) / WORLD_BYTES));
         double cap = ready ? 100 : Math.min(99, target + 6);
         double goal = ready ? 100 : (shown < target ? target : cap);
@@ -528,6 +581,7 @@ final class TitleScreen extends View {
     private void stallTick() {
         if (ready || stopped) return;
         long now = SystemClock.uptimeMillis();
+        if (installing || failed) { lastActivity = now; handler.postDelayed(this::stallTick, 2000); return; }
         if (waitingChoice) {
             if (startMode == 0) { lastActivity = now; handler.postDelayed(this::stallTick, 2000); return; }
             waitingChoice = false;
@@ -535,7 +589,8 @@ final class TitleScreen extends View {
         }
         long quiet = (now - lastActivity) / 1000;
         if (quiet > 30) {
-            label = "No progress for " + quiet + " s" + (lastLabel.isEmpty() ? "" : " (last step: " + lastLabel + ")") + ": the device may be out of memory. Close other apps, or restart the game.";
+            label = "No progress for " + quiet + " s" + (lastLabel.isEmpty() ? "" : " (last step: " + lastLabel + ")")
+                    + (lowMemory() ? ". The phone is low on memory: close other apps." : ". Restart the game if it does not continue.");
             labelColor = 0xffee9966;
             stallLogged = quiet;
         } else if (stallLogged != 0) {
@@ -543,6 +598,12 @@ final class TitleScreen extends View {
             labelColor = 0xffffffff;
         }
         handler.postDelayed(this::stallTick, 2000);
+    }
+
+    private boolean lowMemory() {
+        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+        getContext().getSystemService(ActivityManager.class).getMemoryInfo(memory);
+        return memory.lowMemory;
     }
 
     void stop() {

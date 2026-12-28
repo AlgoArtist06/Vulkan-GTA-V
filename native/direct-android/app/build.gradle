@@ -17,9 +17,9 @@ android {
         applicationId 'com.algoartist.gta5native.dev'
         minSdk 31
         targetSdk 35
-        // Above 1.0.4's 20261222, so 1.0.5 installs over it and keeps the game data.
-        versionCode 20261228
-        versionName '1.0.5'
+        // Above 1.0.5's 20261228, so 1.0.6 installs over it and keeps the game data.
+        versionCode 20261230
+        versionName '1.0.6'
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -46,7 +46,8 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    // native/build_apk.py stages the title art from the player's own game files and the linked libgta5_direct.so.
+    // native/build_apk.py stages the title art from the player's own game files, the installer's files and the linked
+    // libgta5_direct.so.
     sourceSets {
         main {
             assets.srcDirs += [new File(gtaTitleAssets)]
@@ -61,4 +62,10 @@ android {
             excludes += ['**/._*']
         }
     }
+}
+
+dependencies {
+    // The BitTorrent client that downloads the game files.
+    implementation 'org.libtorrent4j:libtorrent4j:2.1.0-39'
+    implementation 'org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39'
 }

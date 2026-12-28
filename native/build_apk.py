@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -39,6 +40,12 @@ NDK_VERSION = '30.0.16248370'
 # LLVM profile of the engine from benchmark runs on a Galaxy S24 (function hashes and counters, no game code).
 PGO_PROFILE_URL = 'https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/engine-profile-1/engine.profdata'
 PGO_PROFILE_SHA256 = 'e0a101cfb4a68acbed98be8bb4491feefd2896893054b598f1cc1b56cd923245'
+# What the app installs the game from: the torrent of the game files, and the files patched for the phone.
+INSTALLER_URL = 'https://github.com/AlgoArtist06/Vulkan-GTA-V/releases/download/v1.0.5/'
+INSTALLER_FILES = {
+    'GTA5Webport-base.torrent': '645aa8ee105542d4733cca989323e173172df816e167216f5b204e543376562d',
+    'GTA-V-native-patches.zip': '5599b5814868330d9a70586ebaf967b4cd3f99658a1c0684af60927ce96e41bb',
+}
 PGO_FLAGS = ['-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', '-Wno-backend-plugin']
 
 # The order the engine patches were developed and applied in. The result is checked
@@ -121,6 +128,7 @@ class Build:
         self.game = args.game.expanduser().resolve()
         self.out = args.out.expanduser().resolve()
         self.jobs = args.jobs
+        self.movies = args.movies.expanduser().resolve() if args.movies else None
         self.pgo = args.pgo
         self.pgo_source = args.pgo_profile
         self.profile = self.out / 'tools' / ('engine-' + PGO_PROFILE_SHA256[:12] + '.profdata')
@@ -375,7 +383,8 @@ def link(build):
     library = build.out / 'jniLibs/arm64-v8a/libgta5_direct.so'
     library.parent.mkdir(parents=True, exist_ok=True)
     hot_cold = ['-Wl,-z,keep-text-section-prefix'] if build.pgo else []
-    run([build.clang, '-shared', '-Wl,--no-undefined', *hot_cold, '-Wl,--gc-sections', '-Wl,--strip-all',
+    # Memory-mapped output can reach an exFAT drive as zeros on macOS, after this step's own check has passed.
+    run([build.clang, '-shared', '-Wl,--no-undefined', '-Wl,--no-mmap-output-file', *hot_cold, '-Wl,--gc-sections', '-Wl,--strip-all',
          '-Wl,-z,max-page-size=16384', '-Wl,-soname,libgta5_direct.so', '@' + str(response),
          '-landroid', '-llog', '-laaudio', '-lmediandk', '-lvulkan', '-ldl', '-lm', '-o', library],
         log=build.out / 'logs/link.log')
@@ -423,6 +432,41 @@ def stage_title(build):
     return 'staged'
 
 
+def stage_installer(build):
+    folder = build.out / 'title-assets/installer'
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO / 'installer/manifest.json', folder / 'manifest.json')
+    for name, digest in INSTALLER_FILES.items():
+        target = folder / name
+        if target.is_file() and sha256_file(target) == digest:
+            continue
+        temporary = build.out / (name + '.part')
+        try:
+            with urllib.request.urlopen(INSTALLER_URL + name, timeout=60) as source, open(temporary, 'wb') as out:
+                shutil.copyfileobj(source, out, 1 << 20)
+        except OSError as error:
+            raise BuildError('Could not download ' + INSTALLER_URL + name + ' (' + str(error) + ').')
+        require(sha256_file(temporary) == digest, name + ' has an unexpected SHA-256.')
+        temporary.replace(target)
+    return 'SHA-256 verified'
+
+
+def stage_movies(build):
+    """The TV clips go into the APK: the torrent of the game files does not have them."""
+    folder = build.out / 'title-assets/movies'
+    if folder.exists():
+        remove_tree(folder)
+    if not build.movies:
+        return 'skipped (no --movies): the TVs in the game stay black'
+    names = re.findall(r'"([^"]+)"', (DIRECT_C / 'movie_names.h').read_text())
+    missing = [name for name in names if not (build.movies / (name + '.mp4')).is_file()]
+    require(not missing, 'TV clips missing in ' + str(build.movies) + ': ' + ', '.join(missing))
+    folder.mkdir(parents=True)
+    for name in names:
+        shutil.copyfile(build.movies / (name + '.mp4'), folder / (name + '.mp4'))
+    return str(len(names)) + ' clips'
+
+
 def debug_keystore():
     keystore = Path.home() / '.android/debug.keystore'
     if not keystore.is_file():
@@ -449,8 +493,14 @@ def package(build):
     shutil.copyfile(built, apk)
     with zipfile.ZipFile(apk) as archive:
         names = archive.namelist()
-    require('lib/arm64-v8a/libgta5_direct.so' in names, 'The APK has no libgta5_direct.so')
+        require('lib/arm64-v8a/libgta5_direct.so' in names, 'The APK has no libgta5_direct.so')
+        with archive.open('lib/arm64-v8a/libgta5_direct.so') as library:
+            require(library.read(4) == b'\x7fELF', 'libgta5_direct.so in the APK is damaged. Run the build again.')
     require('assets/title/chalet.ttf' in names, 'The APK has no title assets')
+    require(all('assets/installer/' + name in names for name in ('manifest.json', *INSTALLER_FILES)), 'The APK has no installer files')
+    with zipfile.ZipFile(apk) as archive:
+        packed = [i.filename for i in archive.infolist() if i.filename.startswith('assets/movies/') and i.compress_type]
+    require(not packed, 'The APK must store the TV clips uncompressed: the game plays them from there')
     apksigner = sorted((build.sdk / 'build-tools').glob('*/apksigner'))
     if apksigner:
         run([apksigner[-1], 'verify', apk], log=build.out / 'logs/apksigner.log')
@@ -469,6 +519,8 @@ STEPS = (
     ('Build the Rust host and Vulkan renderer', build_rust),
     ('Link libgta5_direct.so', link),
     ('Stage the title-screen art', stage_title),
+    ('Fetch the files the app installs the game with', stage_installer),
+    ('Stage the TV clips', stage_movies),
     ('Package and sign GTA-V.apk', package),
 )
 
@@ -479,6 +531,7 @@ def main():
                         help='your GTA5Webport.zip, or the extracted folder that contains game.wasm')
     parser.add_argument('--sdk', help='Android SDK folder (default: ANDROID_HOME or ANDROID_SDK_ROOT)')
     parser.add_argument('--out', type=Path, default=REPO / 'out', help='build folder (default: out/ in this repository)')
+    parser.add_argument('--movies', type=Path, help='folder with the TV clips (<name>.mp4, AV1) to put into the APK')
     parser.add_argument('--jobs', type=int, default=3, help='parallel compilers; each needs about 1 GB of RAM')
     parser.add_argument('--no-pgo', dest='pgo', action='store_false',
                         help='compile the engine without its CPU profile (slower game, no profile download)')
@@ -496,7 +549,7 @@ def main():
     except BuildError as error:
         print('error: ' + str(error), file=sys.stderr)
         return 1
-    print('Done. Install ' + str(build.out / 'GTA-V.apk') + ' with the installer (see SETUP.md).')
+    print('Done. Install ' + str(build.out / 'GTA-V.apk') + ' on the phone (see SETUP.md).')
     return 0
 
 
