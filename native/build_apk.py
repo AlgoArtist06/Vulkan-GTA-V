@@ -52,6 +52,7 @@ PGO_FLAGS = ['-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled', 
 # against native/direct-c/engine-sources.sha256, so a change here shows up at once.
 ENGINE_PATCHES = (
     'shared_ops', 'fast_memory', 'video_memory', 'tso', 'memory_bar', 'no_tessellation',
+    'ssao_resize',
     'gtadrawblit_passes', 'skipped_thread_pool', 'streaming_budget', 'minimap_layout',
     'text_overrides', 'plain_dsp', 'dxvk_emit', 'alloc_guards', 'csm_locals', 'debug_input',
     'opus_resample', 'deferred_resource_release', 'unavailable_movies', 'movie_backend',
