@@ -39,6 +39,19 @@ unsafe extern "C" {
     fn AAudioStream_close(stream:*mut std::ffi::c_void)->i32;
 }
 
+/// Give the calling thread Android's THREAD_PRIORITY_URGENT_AUDIO. The engine's mixer thread calls it too
+/// (patch_audio_priority.py): at normal priority both threads wait behind the game's workers on a busy phone,
+/// the ring runs empty and the sound crackles.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta_native_audio_thread() {
+    #[cfg(target_os="android")]
+    {
+        unsafe extern "C" {fn setpriority(which:i32,who:u32,priority:i32)->i32;}
+        // PRIO_PROCESS with 0 means the calling thread on Linux.
+        if unsafe{setpriority(0,0,-19)}!=0 {crate::services::log_error("[audio] the audio thread keeps its normal priority");}
+    }
+}
+
 #[cfg(target_os="android")]
 struct Stream(*mut std::ffi::c_void);
 #[cfg(target_os="android")]
@@ -81,6 +94,7 @@ impl AudioWorker {
         let failed=Arc::new(AtomicBool::new(false));let worker_failed=failed.clone();
         let s=stop.clone();let r=report.clone();
         let worker=std::thread::Builder::new().name("gta-native-audio".into()).spawn(move || {
+            gta_native_audio_thread();
             let result=(||->Result<()> {
                 // AAudio disconnects a stream on route changes (headphones, Bluetooth, USB) or when
                 // the exclusive device is taken: reopen it; meanwhile the ring keeps draining in real time.
